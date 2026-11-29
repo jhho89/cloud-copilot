@@ -12,6 +12,8 @@ from .tools import (
     get_redis_remediation_recommendations,
     get_redis_snapshot_diff,
     recommend_mysql_indexes,
+)
+from .clickhouse import (
     get_clickhouse_parts_report,
     get_clickhouse_resource_report,
     get_clickhouse_slow_queries,
@@ -22,7 +24,10 @@ from .tools import (
     get_clickhouse_metrics_trends,
     get_clickhouse_snapshot_diff,
     get_clickhouse_remediation_recommendations,
+)
+from .scylla import (
     get_scylladb_slow_queries,
+    recommend_scylladb_data_model,
 )
 from .idle_metrics import collect_database_idle_assessment
 from dotenv import load_dotenv
@@ -46,6 +51,7 @@ Available tools:
 - get_clickhouse_snapshot_diff: Compare two bounded, read-only ClickHouse metric snapshots and report selected numeric deltas.
 - get_clickhouse_remediation_recommendations: Correlate existing ClickHouse evidence into advisory remediation cards without applying changes.
 - get_scylladb_slow_queries: Read node-local system_traces slow-query evidence and read-only nodetool histograms without enabling tracing or changing configuration.
+- recommend_scylladb_data_model: Read bounded ScyllaDB schema metadata, large partition/row/cell evidence, and safe read-only nodetool evidence to advise query-table design without applying changes.
 - get_clickhouse_parts_report: Read only system.parts, merge, mutation, detached-part, part-log, and error evidence for MergeTree forensics.
 - get_clickhouse_resource_report: Read only system memory/cache/disk/storage-policy evidence and metadata-only table, partition, and column size leaders.
 - get_mysql_slow_queries: Read recent slow-query entries from database pod logs, or from an operator-allowlisted file via a read-only tail exec.
@@ -176,6 +182,14 @@ For ScyllaDB slow and expensive query analysis:
 6. Treat evidence as node-local: other Scylla nodes may coordinate different traffic. Correlate proxyhistograms and tablehistograms but do not claim cluster-wide conclusions from one node.
 7. If tracing/slow-query logging, system_traces, RBAC, or cqlshrc is unavailable, report the prerequisite instead of inventing evidence. AllowAllAuthenticator/AllowAllAuthorizer findings do not remove the agent-side safety checks.
 
+For ScyllaDB data-model and query-pattern advice:
+1. Use recommend_scylladb_data_model with one namespace, one database node pod, and one keyspace. Pass table only when the user has identified one table; otherwise bounded keyspace-wide metadata is used.
+2. The tool reads only system_schema.keyspaces, tables, columns, indexes, and views plus system.large_partitions, system.large_rows, and system.large_cells when available. It never reads application data.
+3. It correlates existing system_traces.node_slow_log rows, nodetool tablestats, and nodetool tablehistograms. Missing permissions, virtual tables, tracing, or histograms are evidence gaps, not proof of healthy or unhealthy design.
+4. Recommendations are advisory cards with triggering evidence, suggested change, risk/trade-off, migration/recompaction cost, and "No change was applied." Never generate or execute ALTER TABLE, CREATE TABLE, CREATE MATERIALIZED VIEW, nodetool repair, compaction, cleanup, or any other mutation.
+5. For denormalization and materialized views, require an exact access pattern and operator review. Treat one node's trace/histogram evidence as local; repeat targeted runs for other nodes or shards before claiming a cluster-wide hot partition.
+6. Return output_mode="json" verbatim when requested; the envelope is cloud-copilot.dba.scylladb.v1 with bounded metadata/errors.
+
 For Redis/Valkey output:
 1. Every Redis/Valkey diagnostic supports output_mode='human' (default) or output_mode='json'. JSON is a stable envelope with schema_version, tool, status, generated_at, data.report, and metadata/errors; keep the human Markdown text unchanged unless the user asks for JSON.
 2. When JSON is requested, return the JSON verbatim to tooling and do not reformat it into prose. Preserve empty/unavailable fields and evidence errors rather than inventing values.
@@ -217,6 +231,7 @@ The tool reads Kubernetes pod logs by default for MySQL/MariaDB, which must have
         get_clickhouse_snapshot_diff,
         get_clickhouse_remediation_recommendations,
         get_scylladb_slow_queries,
+        recommend_scylladb_data_model,
     ],
 )
 

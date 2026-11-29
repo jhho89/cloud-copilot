@@ -34,6 +34,8 @@ from .scylla import (
     _scylladb_pod_kind,
     _scylladb_resource_access,
     _scylladb_topology_hints,
+    get_scylladb_slow_queries,
+    recommend_scylladb_data_model,
 )
 
 

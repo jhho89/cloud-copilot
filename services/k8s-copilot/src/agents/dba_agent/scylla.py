@@ -69,7 +69,31 @@ class ScyllaSlowQueryAggregate:
     consistency_levels: set[str] = field(default_factory=set)
     session_ids: set[str] = field(default_factory=set)
     range_scan_count: int = 0
+    unprepared_count: int = 0
     durations_ms: list[float] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ScyllaDataModelAdvice:
+    """One advisory ScyllaDB schema or query-pattern change."""
+
+    title: str
+    severity: str
+    evidence: tuple[str, ...]
+    change: str
+    risk: str
+    migration_cost: str = "No migration cost is known from this metadata-only report."
+    recompaction_cost: str = "Recompaction impact depends on the operator-selected change."
+
+    def render(self) -> list[str]:
+        return [
+            f"- {self.severity} | {self.title}",
+            *(f"  - Evidence: {item}" for item in self.evidence),
+            f"  - Suggested change: {self.change}",
+            f"  - Risk/trade-off: {self.risk}",
+            f"  - Migration/recompaction: {self.migration_cost}; {self.recompaction_cost}",
+            "  - No change was applied.",
+        ]
 
 
 _SCYLLA_NODETOOL_SPECS: dict[str, dict[str, Any]] = {}
@@ -118,10 +142,17 @@ _SCYLLA_ALLOWED_CQL_TARGETS = {
     "system.config",
     "system_schema.keyspaces",
     "system_schema.tables",
+    "system_schema.columns",
+    "system_schema.indexes",
+    "system_schema.views",
     "system_traces.node_slow_log",
     "system_traces.sessions",
     "system_traces.events",
+    "system.large_partitions",
+    "system.large_rows",
+    "system.large_cells",
 }
+_SCYLLA_DATA_MODEL_ROW_LIMIT = 100
 
 
 def _register_cql_template(template: ScyllaCQLTemplate) -> ScyllaCQLTemplate:
@@ -153,6 +184,114 @@ _register_cql_template(
         1,
         "Read selected local cluster metadata.",
         "SELECT JSON key, cluster_name, datacenter, rack, release_version, host_id, listen_address FROM system.local LIMIT 1",
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_schema_keyspace.v1",
+        1,
+        "Read one keyspace's schema metadata.",
+        "SELECT JSON keyspace_name, replication, durable_writes FROM system_schema.keyspaces WHERE keyspace_name = {keyspace} LIMIT 1",
+        required_params=("keyspace",),
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_schema_table.v1",
+        1,
+        "Read one table's bounded schema metadata.",
+        "SELECT JSON keyspace_name, table_name, options FROM system_schema.tables WHERE keyspace_name = {keyspace} AND table_name = {table} LIMIT 1",
+        required_params=("keyspace", "table"),
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_schema_keyspace_tables.v1",
+        1,
+        "Read bounded table metadata for one keyspace.",
+        "SELECT JSON keyspace_name, table_name, options FROM system_schema.tables WHERE keyspace_name = {keyspace} LIMIT {limit}",
+        required_params=("keyspace", "limit"),
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_schema_table_columns.v1",
+        1,
+        "Read one table's bounded column metadata.",
+        "SELECT JSON keyspace_name, table_name, column_name, type, kind, position FROM system_schema.columns WHERE keyspace_name = {keyspace} AND table_name = {table} LIMIT {limit}",
+        required_params=("keyspace", "table", "limit"),
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_schema_keyspace_columns.v1",
+        1,
+        "Read bounded column metadata for one keyspace.",
+        "SELECT JSON keyspace_name, table_name, column_name, type, kind, position FROM system_schema.columns WHERE keyspace_name = {keyspace} LIMIT {limit}",
+        required_params=("keyspace", "limit"),
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_schema_table_indexes.v1",
+        1,
+        "Read one table's bounded secondary-index metadata.",
+        "SELECT JSON keyspace_name, table_name, index_name, kind, options FROM system_schema.indexes WHERE keyspace_name = {keyspace} AND table_name = {table} LIMIT {limit}",
+        required_params=("keyspace", "table", "limit"),
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_schema_keyspace_indexes.v1",
+        1,
+        "Read bounded secondary-index metadata for one keyspace.",
+        "SELECT JSON keyspace_name, table_name, index_name, kind, options FROM system_schema.indexes WHERE keyspace_name = {keyspace} LIMIT {limit}",
+        required_params=("keyspace", "limit"),
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_schema_table_views.v1",
+        1,
+        "Read one table's bounded materialized-view metadata.",
+        "SELECT JSON keyspace_name, view_name, base_table_name, base_table_id, where_clause FROM system_schema.views WHERE keyspace_name = {keyspace} AND base_table_name = {table} LIMIT {limit}",
+        required_params=("keyspace", "table", "limit"),
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_schema_keyspace_views.v1",
+        1,
+        "Read bounded materialized-view metadata for one keyspace.",
+        "SELECT JSON keyspace_name, view_name, base_table_name, base_table_id, where_clause FROM system_schema.views WHERE keyspace_name = {keyspace} LIMIT {limit}",
+        required_params=("keyspace", "limit"),
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_large_partitions.v1",
+        1,
+        "Read a bounded large-partition diagnostic sample when available.",
+        "SELECT JSON * FROM system.large_partitions LIMIT {limit}",
+        required_params=("limit",),
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_large_rows.v1",
+        1,
+        "Read a bounded large-row diagnostic sample when available.",
+        "SELECT JSON * FROM system.large_rows LIMIT {limit}",
+        required_params=("limit",),
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_large_cells.v1",
+        1,
+        "Read a bounded large-cell diagnostic sample when available.",
+        "SELECT JSON * FROM system.large_cells LIMIT {limit}",
+        required_params=("limit",),
     )
 )
 _register_cql_template(
@@ -508,6 +647,14 @@ def _validate_nodetool_arguments(argv: list[str]) -> list[str]:
     return _validate_nodetool(argv)
 
 
+def _validate_scylladb_identifier(value: object, label: str = "identifier") -> str:
+    """Validate one unquoted CQL identifier without accepting user SQL text."""
+    text = str(value or "")
+    if not _SCYLLA_IDENTIFIER_RE.fullmatch(text) or "." in text:
+        raise ValueError(f"{label} must be a single, unquoted ScyllaDB identifier.")
+    return text
+
+
 def _detect_nodetool(
     namespace: str,
     pod_name: str,
@@ -652,6 +799,9 @@ def render_scylladb_cql_template(
         except ValueError as exc:
             raise ScyllaCQLTemplateError("session_id must be a UUID.") from exc
         sql = sql.replace("{session_id}", session_id)
+    for name, label in (("keyspace", "keyspace"), ("table", "table")):
+        if name in supplied:
+            sql = sql.replace(f"{{{name}}}", _validate_scylladb_identifier(supplied[name], label))
     if "{" in sql or "}" in sql:
         raise ScyllaCQLTemplateError("A required ScyllaDB CQL template parameter was not rendered.")
     return sql
@@ -855,6 +1005,8 @@ def _scylladb_aggregates(rows: list[dict[str, Any]]) -> list[ScyllaSlowQueryAggr
             aggregate = ScyllaSlowQueryAggregate(statement_shape=shape, keyspace=keyspace, table=table)
             aggregates[key] = aggregate
         aggregate.run_count += 1
+        if str(sql or "") != shape:
+            aggregate.unprepared_count += 1
         duration = _scylladb_duration_ms(row.get("duration", row.get("duration_us")))
         if duration is None:
             duration = _scylladb_number(row.get("duration_ms")) or 0.0
@@ -1056,6 +1208,504 @@ def _scylladb_top_histogram(
         except Exception as exc:
             errors.append(f"nodetool tablehistograms {target} unavailable: {_scylladb_redacted_text(exc, 160)}")
     return evidence, errors
+
+
+def _scylladb_schema_snapshot(
+    namespace: str,
+    pod_name: str,
+    keyspace: str,
+    table: Optional[str],
+    *,
+    container: Optional[str],
+) -> tuple[dict[str, Any], list[str]]:
+    """Collect only schema metadata and preserve every read/permission gap."""
+    errors: list[str] = []
+    keyspace_rows: list[dict[str, Any]] = []
+    table_rows: list[dict[str, Any]] = []
+    column_rows: list[dict[str, Any]] = []
+    index_rows: list[dict[str, Any]] = []
+    view_rows: list[dict[str, Any]] = []
+    for template_id, params, label, target in (
+        ("scylladb_schema_keyspace.v1", {"keyspace": keyspace}, "keyspace metadata", keyspace_rows),
+    ):
+        try:
+            target.extend(_run_cql_template(namespace, pod_name, template_id, params, container=container)[0])
+        except Exception as exc:
+            errors.append(f"{label} unavailable: {_scylladb_redacted_text(exc, 200)}")
+
+    if table:
+        table_template_id = "scylladb_schema_table.v1"
+        table_params: dict[str, Any] = {"keyspace": keyspace, "table": table}
+        table_label = "table metadata"
+    else:
+        table_template_id = "scylladb_schema_keyspace_tables.v1"
+        table_params = {"keyspace": keyspace, "limit": _SCYLLA_DATA_MODEL_ROW_LIMIT}
+        table_label = "keyspace table metadata"
+    try:
+        table_rows.extend(_run_cql_template(namespace, pod_name, table_template_id, table_params, container=container)[0])
+    except Exception as exc:
+        errors.append(f"{table_label} unavailable: {_scylladb_redacted_text(exc, 200)}")
+
+    selected_tables = _scylladb_table_metadata(table_rows)
+    for template_id, columns, label in (
+        (
+            "scylladb_schema_table_columns.v1",
+            column_rows,
+            "column metadata",
+        ),
+        (
+            "scylladb_schema_table_indexes.v1",
+            index_rows,
+            "secondary-index metadata",
+        ),
+        (
+            "scylladb_schema_table_views.v1",
+            view_rows,
+            "materialized-view metadata",
+        ),
+    ):
+        if table:
+            try:
+                rows, _ = _run_cql_template(
+                    namespace,
+                    pod_name,
+                    template_id,
+                    {"keyspace": keyspace, "table": table, "limit": _SCYLLA_DATA_MODEL_ROW_LIMIT},
+                    container=container,
+                )
+                columns.extend(rows)
+            except Exception as exc:
+                errors.append(f"{label} unavailable: {_scylladb_redacted_text(exc, 200)}")
+        else:
+            template = template_id.replace("_table_", "_keyspace_")
+            try:
+                rows, _ = _run_cql_template(
+                    namespace,
+                    pod_name,
+                    template,
+                    {"keyspace": keyspace, "limit": _SCYLLA_DATA_MODEL_ROW_LIMIT},
+                    container=container,
+                )
+                columns.extend(rows)
+            except Exception as exc:
+                errors.append(f"{label} unavailable: {_scylladb_redacted_text(exc, 200)}")
+
+    return {
+        "keyspace_rows": keyspace_rows,
+        "tables": selected_tables,
+        "columns": column_rows,
+        "indexes": index_rows,
+        "views": view_rows,
+    }, errors
+
+
+def _scylladb_large_evidence(
+    namespace: str,
+    pod_name: str,
+    keyspace: str,
+    table: Optional[str],
+    *,
+    container: Optional[str],
+) -> tuple[dict[str, list[dict[str, Any]]], list[str]]:
+    evidence: dict[str, list[dict[str, Any]]] = {"large_partitions": [], "large_rows": [], "large_cells": []}
+    errors: list[str] = []
+    for name, rows in evidence.items():
+        try:
+            fetched, _ = _run_cql_template(
+                namespace,
+                pod_name,
+                f"scylladb_{name}.v1",
+                {"limit": _SCYLLA_DATA_MODEL_ROW_LIMIT},
+                container=container,
+                operation="scylladb_large_evidence_read",
+                request_timeout=45,
+            )
+            rows.extend(
+                row
+                for row in fetched
+                if str(row.get("keyspace_name", "")) == keyspace
+                and (not table or str(row.get("table_name", "")) == table)
+            )
+        except Exception as exc:
+            errors.append(f"system.{name} unavailable: {_scylladb_redacted_text(exc, 200)}")
+    return evidence, errors
+
+
+def _scylladb_slow_evidence(
+    namespace: str,
+    pod_name: str,
+    *,
+    container: Optional[str],
+) -> tuple[list[ScyllaSlowQueryAggregate], list[str]]:
+    """Reuse the existing bounded node_slow_log source for data-model correlation."""
+    errors: list[str] = []
+    try:
+        rows, _ = _run_cql_template(
+            namespace,
+            pod_name,
+            "scylladb_node_slow_log.v1",
+            {"limit": _SCYLLA_TRACE_ROW_LIMIT},
+            container=container,
+            operation="scylladb_slow_log_read",
+            request_timeout=60,
+        )
+    except Exception as exc:
+        return [], [f"system_traces.node_slow_log unavailable: {_scylladb_redacted_text(exc, 200)}"]
+
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=60)
+    selected = []
+    for row in rows:
+        started_at = _scylladb_timestamp(row.get("started_at"))
+        duration = _scylladb_duration_ms(row.get("duration", row.get("duration_us")))
+        if duration is None:
+            duration = _scylladb_number(row.get("duration_ms")) or 0.0
+        if duration >= 500 and (started_at is None or started_at >= cutoff):
+            selected.append(row)
+    return _scylladb_aggregates(selected), []
+
+
+def _scylladb_size_bytes(value: Any) -> Optional[float]:
+    match = re.fullmatch(r"([\d,.]+)\s*([KMGT]?i?B)", str(value or "").strip(), re.IGNORECASE)
+    if not match:
+        return _scylladb_number(value)
+    number = _scylladb_number(match.group(1).replace(",", ""))
+    if number is None:
+        return None
+    unit = match.group(2).upper().replace("IB", "B")
+    factors = {"B": 1, "KB": 1_000, "MB": 1_000_000, "GB": 1_000_000_000, "TB": 1_000_000_000_000}
+    if "IB" in match.group(2).upper():
+        factors = {"B": 1, "KB": 1_024, "MB": 1_024**2, "GB": 1_024**3, "TB": 1_024**4}
+    return number * factors.get(unit, 1)
+
+
+def _scylladb_tablestats(output: object) -> list[dict[str, str]]:
+    """Extract bounded table/counter labels from existing nodetool tablestats text."""
+    tables: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    for raw_line in str(output or "").splitlines()[:800]:
+        line = raw_line.strip()
+        if not line:
+            continue
+        keyspace_match = re.match(r"(?i)^Keyspace\s*:\s*(\S+)$", line)
+        table_match = re.match(r"(?i)^Table\s*:\s*(\S+)$", line)
+        if keyspace_match and (not current or current.get("keyspace") != keyspace_match.group(1)):
+            current = {"keyspace": keyspace_match.group(1)}
+            tables.append(current)
+        elif table_match:
+            current = {"keyspace": (current or {}).get("keyspace", ""), "table": table_match.group(1)}
+            tables.append(current)
+        elif current is not None and ":" in line:
+            label, value = line.split(":", 1)
+            current[label.strip().lower()] = value.strip()
+    return tables[:100]
+
+
+def _scylladb_matching_tablestats(
+    tablestats: list[dict[str, str]],
+    keyspace: str,
+    table: str,
+) -> dict[str, str]:
+    for row in tablestats:
+        if row.get("keyspace") == keyspace and row.get("table") == table:
+            return row
+    return {}
+
+
+def _scylladb_table_columns(
+    columns: list[dict[str, Any]],
+    keyspace: str,
+    table: str,
+) -> list[dict[str, Any]]:
+    return [row for row in columns if str(row.get("keyspace_name", "")) == keyspace and str(row.get("table_name", "")) == table]
+
+
+def _scylladb_partition_keys(columns: list[dict[str, Any]]) -> list[tuple[int, str]]:
+    keys: list[tuple[int, str]] = []
+    for row in columns:
+        if str(row.get("kind", "")).lower() == "partition_key":
+            try:
+                position = int(row.get("position", 0))
+            except (TypeError, ValueError):
+                position = 999
+            keys.append((position, str(row.get("column_name", ""))))
+    return sorted(keys)
+
+
+def _scylladb_compaction_class(options: Any) -> str:
+    value = _scylladb_option_value(options, "class")
+    if value:
+        return value
+    if isinstance(options, dict):
+        compaction = options.get("compaction")
+        if isinstance(compaction, dict) and compaction.get("class"):
+            return str(compaction["class"])
+    return ""
+
+
+def _scylladb_pattern_summary(
+    aggregate: ScyllaSlowQueryAggregate,
+    partition_keys: list[tuple[int, str]],
+) -> tuple[list[str], list[str]]:
+    shape = aggregate.statement_shape.lower()
+    findings: list[str] = []
+    patterns: list[str] = []
+    if "allow filtering" in shape:
+        patterns.append("allow_filtering")
+        findings.append(f"ALLOW FILTERING appeared in {aggregate.run_count} slow query/queries.")
+    if re.search(r"\b(?:like|contains|token\s*\(|token\s+|between)\b|\bany\b", shape):
+        patterns.append("secondary_index_or_unbounded_scan")
+        findings.append(f"an index-like/unbounded scan shape appeared in {aggregate.run_count} slow query/queries.")
+    first_key = partition_keys[0][1] if partition_keys else ""
+    if first_key and re.search(rf"\b{re.escape(first_key)}\s+in\s*\(", shape):
+        patterns.append("multi_partition_in")
+        findings.append(f"an IN predicate on partition key {first_key} appeared in {aggregate.run_count} slow query/queries.")
+    elif " in (" in shape and partition_keys:
+        patterns.append("multi_partition_in")
+        findings.append(f"an IN predicate appeared in {aggregate.run_count} slow query/queries; verify whether it spans partitions.")
+    if aggregate.range_scan_count:
+        patterns.append("range_scan")
+        findings.append(f"{aggregate.range_scan_count} of {aggregate.run_count} slow queries had range-scan shape.")
+    if re.search(r"\bif\s+(?:not\s+)?exists\b", shape):
+        patterns.append("lwt")
+        findings.append(f"{aggregate.run_count} lightweight-transaction-shaped writes were observed.")
+    if " limit " not in f" {shape} " and not aggregate.range_scan_count:
+        patterns.append("paging_or_limit_gap")
+        findings.append("the normalized statement had no LIMIT; client page size was not visible in this bounded trace.")
+    if aggregate.unprepared_count:
+        patterns.append("unprepared_statement")
+        findings.append(f"{aggregate.unprepared_count} of {aggregate.run_count} slow queries contained inlined literal values.")
+    return patterns, findings
+
+
+def _scylladb_data_model_recommendations(
+    keyspace: str,
+    table: str,
+    *,
+    table_row: dict[str, Any],
+    columns: list[dict[str, Any]],
+    indexes: list[dict[str, Any]],
+    views: list[dict[str, Any]],
+    large_evidence: dict[str, list[dict[str, Any]]],
+    histogram: list[dict[str, float | str]],
+    tablestats: dict[str, str],
+    aggregates: list[ScyllaSlowQueryAggregate],
+    replication: Any,
+) -> list[ScyllaDataModelAdvice]:
+    partition_keys = _scylladb_partition_keys(columns)
+    partition_key_text = ", ".join(name for _, name in partition_keys) or "unknown"
+    partition_count = len(partition_keys)
+    options = table_row.get("options")
+    compaction = _scylladb_compaction_class(options)
+    ttl = _scylladb_option_value(options, "default_time_to_live")
+    recommendations: list[ScyllaDataModelAdvice] = []
+    matching = [item for item in aggregates if item.keyspace == keyspace and item.table == table]
+    slow_count = sum(item.run_count for item in matching)
+
+    if large_evidence["large_partitions"]:
+        sample = large_evidence["large_partitions"][:3]
+        recommendations.append(
+            ScyllaDataModelAdvice(
+                title=f"Review partition-key design for {keyspace}.{table}",
+                severity="high",
+                evidence=(
+                    f"system.large_partitions returned {len(large_evidence['large_partitions'])} matching rows; first {len(sample)} are present in bounded evidence.",
+                    f"Current partition key(s): {partition_key_text} ({partition_count} column[s]).",
+                ),
+                change=(
+                    "Model the access pattern first; add a bounded time/tenant/status component to the partition key "
+                    "and bucket high-cardinality hot keys only when the application can query those buckets."
+                ),
+                risk="Bucketing changes result composition and can require parallel lookups or application-side merging.",
+                migration_cost="Requires a new table, backfill/dual-write, query migration, verification, and old-table retention before cutover.",
+                recompaction_cost="Backfill can add compaction pressure; use bounded concurrency and operator-controlled compaction capacity.",
+            )
+        )
+
+    if large_evidence["large_rows"] or large_evidence["large_cells"]:
+        source_names = [name for name in ("large_rows", "large_cells") if large_evidence[name]]
+        recommendations.append(
+            ScyllaDataModelAdvice(
+                title=f"Reduce oversized row/cell payloads in {keyspace}.{table}",
+                severity="medium",
+                evidence=(f"system.{source_names[0]} returned {len(large_evidence[source_names[0]])} matching row(s).",),
+                change="Split large collections or blobs into separate lookup tables and return only needed fields in queries.",
+                risk="This can add reads and application joins; large collection reads may still be required by callers.",
+                migration_cost="A new table and bounded backfill/dual-read are required before deleting old data.",
+                recompaction_cost="Rewriting rows can trigger compaction and temporary storage growth.",
+            )
+        )
+
+    if tablestats and any("tombstone" in name for name in tablestats):
+        recommendations.append(
+            ScyllaDataModelAdvice(
+                title=f"Investigate tombstone accumulation in {keyspace}.{table}",
+                severity="medium",
+                evidence=("nodetool tablestats exposed a tombstone-related field for this table.",),
+                change="Review TTL/delete patterns and verify tombstone-aware reads; consider TTL design and compaction timing as operator changes.",
+                risk="Altering TTL or compaction affects data retention and read amplification; requires data-owner approval.",
+                migration_cost="Usually configuration/data-lifecycle migration; existing SSTables may need time to age out.",
+                recompaction_cost="Compaction may perform substantial anti-entropy work after TTL/deletes change.",
+            )
+        )
+
+    if matching and any("allow_filtering" in _scylladb_pattern_summary(item, partition_keys)[0] for item in matching):
+        recommendations.append(
+            ScyllaDataModelAdvice(
+                title=f"Replace ALLOW FILTERING reads of {keyspace}.{table}",
+                severity="high",
+                evidence=(f"{sum(item.run_count for item in matching if 'allow_filtering' in _scylladb_pattern_summary(item, partition_keys)[0])} slow query/queries contained ALLOW FILTERING.",),
+                change="Create a query-specific denormalized table whose primary key matches the filter or restrict the query to full-partition reads.",
+                risk="Denormalization increases storage and write amplification and requires application query changes.",
+                migration_cost="Requires new-table backfill, dual-write/dual-read, correctness verification, and staged cutover.",
+                recompaction_cost="Backfill and higher write volume increase compaction load until steady state is reached.",
+            )
+        )
+
+    if indexes and not views:
+        recommendations.append(
+            ScyllaDataModelAdvice(
+                title=f"Evaluate query-specific tables before relying on indexes for {keyspace}.{table}",
+                severity="medium",
+                evidence=(f"system_schema.indexes exposed {len(indexes)} index definition(s); system_schema.views exposed {len(views)} matching view(s).",),
+                change="For hot predicate queries, prefer a denormalized table with the access pattern as primary key. Consider a materialized view only when its key exactly matches one query and write amplification is acceptable.",
+                risk="Indexes and materialized views add read/write amplification and can perform poorly for selective or high-cardinality patterns.",
+                migration_cost="Denormalized tables need backfill and application migration; views require view-build verification.",
+                recompaction_cost="Additional writes and view/index maintenance increase background compaction load.",
+            )
+        )
+
+    if any("multi_partition_in" in _scylladb_pattern_summary(item, partition_keys)[0] for item in matching):
+        recommendations.append(
+            ScyllaDataModelAdvice(
+                title=f"Bound multi-partition IN usage against {keyspace}.{table}",
+                severity="medium",
+                evidence=("Slow-query evidence included an IN predicate that may cross partition boundaries.",),
+                change="Keep IN lists small and targeted, or use a denormalized lookup table keyed by the actual query attribute.",
+                risk="Large IN lists fan out across partitions and can create coordinator hot spots and uneven latency.",
+                migration_cost="A lookup-table alternative needs design, backfill, and application changes.",
+                recompaction_cost="More write locations increase compaction and repair work.",
+            )
+        )
+
+    if any("range_scan" in _scylladb_pattern_summary(item, partition_keys)[0] for item in matching):
+        recommendations.append(
+            ScyllaDataModelAdvice(
+                title=f"Anchor range reads in {keyspace}.{table}",
+                severity="medium",
+                evidence=("Slow-query evidence included unbounded or range-shaped predicates.",),
+                change="Bound every query by a full partition key, then use clustering-key ranges with explicit page state or bounded paging.",
+                risk="Rewriting scans may move work into application iteration; missing bounds can silently become full scans.",
+                migration_cost="Often client/query changes only; denormalization adds backfill if a new key is needed.",
+                recompaction_cost="No schema rewrite may be needed; higher query locality can reduce recompaction pressure.",
+            )
+        )
+
+    if any("unprepared_statement" in _scylladb_pattern_summary(item, partition_keys)[0] for item in matching):
+        recommendations.append(
+            ScyllaDataModelAdvice(
+                title=f"Use bound/prepared statements against {keyspace}.{table}",
+                severity="medium",
+                evidence=("Slow-query evidence included inlined literal values in the original statement text.",),
+                change="Move values into driver bound parameters and reuse prepared statements when the application supports them.",
+                risk="Driver-side statement caching and cluster topology awareness need validation; prepared statements are not automatically beneficial in every client pool.",
+                migration_cost="Usually application-side changes and rolling deployment; no schema backfill is required.",
+                recompaction_cost="No recompaction impact is expected; lower repeated parse/plan work can reduce CPU pressure.",
+            )
+        )
+
+    if any("paging_or_limit_gap" in _scylladb_pattern_summary(item, partition_keys)[0] for item in matching):
+        recommendations.append(
+            ScyllaDataModelAdvice(
+                title=f"Review paging/limits for reads of {keyspace}.{table}",
+                severity="medium",
+                evidence=("The normalized slow query had no LIMIT and page-size evidence was unavailable in this bounded trace.",),
+                change="Set an explicit client page size or partition/row limit and iterate only as many pages as the caller consumes.",
+                risk="Too-small pages can increase coordinator round trips; too-large pages can amplify latency and memory pressure.",
+                migration_cost="Usually client-side query changes; no schema migration is implied.",
+                recompaction_cost="No direct recompaction impact is expected.",
+            )
+        )
+
+    collection_columns = [row for row in columns if re.match(r"(?i)^(frozen<)?(?:list|set|map)<", str(row.get("type", "")))]
+    if collection_columns and (large_evidence["large_partitions"] or large_evidence["large_rows"] or large_evidence["large_cells"]):
+        names = ", ".join(str(row.get("column_name", "")) for row in collection_columns[:5])
+        recommendations.append(
+            ScyllaDataModelAdvice(
+                title=f"Review collection ownership in {keyspace}.{table}",
+                severity="medium",
+                evidence=(f"Columns {names} use list/set/map types and oversized partition/row/cell evidence is present.",),
+                change="Avoid unbounded growth in one collection; use append-only or keyed child tables and read only needed members.",
+                risk="Splitting collections changes update semantics, uniqueness, and read fan-out.",
+                migration_cost="Requires a new child table and data backfill with application semantic verification.",
+                recompaction_cost="Smaller writes/rewrites can reduce large-partition compaction work over time.",
+            )
+        )
+
+    counter_columns = [row for row in columns if "counter" in str(row.get("type", "")).lower()]
+    if counter_columns and partition_count <= 1:
+        names = ", ".join(str(row.get("column_name", "")) for row in counter_columns[:5])
+        recommendations.append(
+            ScyllaDataModelAdvice(
+                title=f"Review counter-key cardinality in {keyspace}.{table}",
+                severity="low",
+                evidence=(f"Counter columns {names}; partition key(s): {partition_key_text}.",),
+                change="Validate that hot counters are neither unbounded per key nor concentrated on one partition; use a bounded time dimension where semantics permit.",
+                risk="Counter semantics are constrained and bucketing changes how values must be aggregated or expired.",
+                migration_cost="A new counter table requires backfill or start-at-zero semantics and application changes.",
+                recompaction_cost="More distinct counters can increase SSTable/compaction footprint.",
+            )
+        )
+
+    time_columns = [
+        row
+        for row in columns
+        if str(row.get("kind", "")).lower() == "clustering"
+        and re.search(r"(?i)timestamp|timeuuid|date", str(row.get("type", "")))
+    ]
+    if time_columns and ("SizeTiered" in compaction or not compaction) and ttl in {"0", ""}:
+        names = ", ".join(str(row.get("column_name", "")) for row in time_columns[:5])
+        recommendations.append(
+            ScyllaDataModelAdvice(
+                title=f"Evaluate TWCS for time-series reads in {keyspace}.{table}",
+                severity="medium",
+                evidence=(
+                    f"Time-like clustering column(s): {names}; compaction class evidence: {compaction or 'unavailable'}; TTL: {ttl or '0/unavailable'}.",
+                ),
+                change="Discuss TWCS with the operator for append-mostly time-series data with aligned TTLs and no frequent out-of-order updates.",
+                risk="TWCS needs careful TTL/window alignment and unsuitable churn can increase read amplification.",
+                migration_cost="Changing compaction is online but needs operator planning, capacity control, and validation.",
+                recompaction_cost="Initial consolidation can be expensive; monitor compaction I/O and defer it from peak load.",
+            )
+        )
+
+    replication_factor = _scylladb_replication_factor(replication)
+    if replication_factor == "1":
+        recommendations.append(
+            ScyllaDataModelAdvice(
+                title=f"Validate resilience of keyspace {keyspace}",
+                severity="high",
+                evidence=("Schema evidence reported replication factor 1.",),
+                change="Review the intended quorum/availability model with the database owner; ensure RF and NetworkTopologyStrategy settings match the deployed DC/rack topology.",
+                risk="RF and consistency changes affect availability, write capacity, consistency, and cost.",
+                migration_cost="RF changes can require rolling operations and stream/bootstrap time.",
+                recompaction_cost="New replicas stream data and increase compaction/network load.",
+            )
+        )
+
+    recommendations.append(
+        ScyllaDataModelAdvice(
+            title=f"Confirm tablet mode assumptions for {keyspace}.{table}",
+            severity="low",
+            evidence=(
+                f"Local node evidence is one pod; topology and table-to-tablet placement are not conclusive from {len(histogram)} histogram row(s).",
+            ),
+            change="With the operator, confirm whether this cluster/table uses tablets, how placement maps to DC/rack, and whether tablet splitting is appropriate before changing keys.",
+            risk="Tablet behavior changes shard/placement considerations; assumptions from vnode tuning may not apply.",
+            migration_cost="No automatic migration is implied; key redesign still requires backfill and cutover.",
+            recompaction_cost="Tablet splitting/rebalancing can drive background I/O and compaction.",
+        )
+    )
+    return recommendations
 
 
 def get_scylladb_slow_queries(
@@ -1266,5 +1916,300 @@ def get_scylladb_slow_queries(
             "minutes": minutes,
             "min_duration_ms": min_duration_ms,
             "limit": limit,
+        },
+    )
+
+
+def recommend_scylladb_data_model(
+    namespace: str,
+    pod: str,
+    keyspace: str,
+    table: Optional[str] = None,
+    output_mode: str = "human",
+    *,
+    container: Optional[str] = None,
+) -> str:
+    """Give evidence-linked ScyllaDB schema/query-pattern advice without changing anything."""
+    tool = "recommend_scylladb_data_model"
+    mode = "human"
+    try:
+        mode = _scylladb_output_mode(output_mode)
+        namespace = _validate_scylladb_identifier(namespace, "namespace")
+        if not str(pod or "").strip():
+            raise ValueError("pod is required.")
+        keyspace = _validate_scylladb_identifier(keyspace, "keyspace")
+        table = _validate_scylladb_identifier(table, "table") if table else None
+        from .tools import _load_kubernetes_client
+
+        v1 = _load_kubernetes_client()
+        pods = _scylladb_pod_candidates(v1, namespace, pod, None)
+    except Exception as exc:
+        return _scylladb_tool_error(tool, f"Error preparing ScyllaDB data-model analysis: {exc}", mode)
+
+    if not pods:
+        return _scylladb_tool_error(
+            tool,
+            "No matching ScyllaDB database node pod was found. Use find_database_pods with 'scylladb' to confirm labels.",
+            mode,
+        )
+
+    target_pod = pods[0]
+    target_namespace = target_pod.metadata.namespace
+    target_pod_name = target_pod.metadata.name
+    label = f"{target_namespace}/{target_pod_name}"
+    errors: list[str] = []
+    try:
+        local = _scylladb_local_metadata(target_namespace, target_pod_name, container=container)
+        if local.get("error"):
+            errors.append(f"{label}: local metadata unavailable: {local['error']}")
+        snapshot, schema_errors = _scylladb_schema_snapshot(
+            target_namespace,
+            target_pod_name,
+            keyspace,
+            table,
+            container=container,
+        )
+        errors.extend(f"{label}: {error}" for error in schema_errors)
+        large_evidence, large_errors = _scylladb_large_evidence(
+            target_namespace,
+            target_pod_name,
+            keyspace,
+            table,
+            container=container,
+        )
+        errors.extend(f"{label}: {error}" for error in large_errors)
+        aggregates, slow_errors = _scylladb_slow_evidence(
+            target_namespace,
+            target_pod_name,
+            container=container,
+        )
+        errors.extend(f"{label}: {error}" for error in slow_errors)
+    except Exception as exc:
+        return _scylladb_tool_error(
+            tool,
+            f"{label}: ScyllaDB metadata analysis failed: {_scylladb_redacted_text(exc, 320)}",
+            mode,
+        )
+
+    tablestats: list[dict[str, str]] = []
+    try:
+        tablestats_output = _run_nodetool(
+            target_namespace,
+            target_pod_name,
+            ["nodetool", "tablestats"],
+            container,
+            timeout_seconds=60,
+        )
+        tablestats = _scylladb_tablestats(tablestats_output)
+        if not tablestats:
+            errors.append(f"{label}: nodetool tablestats returned no parseable table block.")
+    except Exception as exc:
+        errors.append(f"{label}: nodetool tablestats unavailable: {_scylladb_redacted_text(exc, 200)}")
+
+    table_rows = [
+        (name, row)
+        for name, row in snapshot["tables"].items()
+        if str(row.get("keyspace_name", "")) == keyspace and (not table or name == table)
+    ]
+    if not table_rows:
+        return _scylladb_tool_error(
+            tool,
+            f"{label}: no {keyspace}.{table or '*'} table metadata was readable; report the privilege/metadata gap instead of guessing.",
+            mode,
+        )
+
+    # Rank by observed slow-query impact, then schema name for stable output.
+    ordered = sorted(
+        table_rows,
+        key=lambda table_item: (
+            -sum(
+                aggregate.total_duration_ms
+                for aggregate in aggregates
+                if aggregate.keyspace == keyspace and aggregate.table == table_item[0]
+            ),
+            table_item[0],
+        ),
+    )
+    histogram_targets = {name for name, _row in ordered[:_SCYLLA_HISTOGRAM_TABLES]}
+    sections: list[str] = []
+    local_text = ", ".join(
+        f"{name}={local[name]}"
+        for name in ("cluster_name", "datacenter", "rack", "release_version")
+        if local.get(name)
+    )
+    section = [
+        "### Node context",
+        f"- Target: {label}",
+        f"- Local evidence: {local_text or 'unavailable'}.",
+        "- Schema reads target system_schema; large-partition evidence reads system.* diagnostic tables when available.",
+        "- This is node-local evidence and does not prove cluster-wide behavior.",
+    ]
+    keyspace_rows = snapshot["keyspace_rows"]
+    replication = keyspace_rows[0].get("replication") if keyspace_rows else None
+    if replication is not None:
+        section.append(f"- Keyspace replication metadata: {_scylladb_redacted_text(json.dumps(replication), 240)}.")
+    else:
+        section.append("- Keyspace replication metadata: unavailable (a privilege or schema gap is recorded in errors).")
+    section.append("")
+
+    schema_section = ["### Schema metadata (bounded)"]
+    for table_name, row in ordered:
+        columns = _scylladb_table_columns(snapshot["columns"], keyspace, table_name)
+        partition_keys = _scylladb_partition_keys(columns)
+        clustering = [row.get("column_name", "") for row in columns if str(row.get("kind", "")).lower() == "clustering"]
+        indexes = [
+            row
+            for row in snapshot["indexes"]
+            if str(row.get("keyspace_name", "")) == keyspace and str(row.get("table_name", "")) == table_name
+        ]
+        views = [
+            row
+            for row in snapshot["views"]
+            if str(row.get("keyspace_name", "")) == keyspace and str(row.get("base_table_name", "")) == table_name
+        ]
+        options = row.get("options")
+        schema_section.extend(
+            [
+                f"- {keyspace}.{table_name}: partition_key={', '.join(name for _, name in partition_keys) or 'unknown'}; "
+                f"clustering={','.join(str(name) for name in clustering) or 'none'}; "
+                f"compaction={_scylladb_compaction_class(options) or 'unavailable'}; "
+                f"default_time_to_live={_scylladb_option_value(options, 'default_time_to_live') or 'unavailable'}; "
+                f"indexes={len(indexes)}; views={len(views)}.",
+            ]
+        )
+    section.extend(schema_section)
+    section.append("")
+
+    large_section = ["### Large partition/row/cell evidence"]
+    if not any(large_evidence.values()):
+        large_section.append(
+            "- No matching large-partition/row/cell rows were returned in the bounded sample, or all source tables were unavailable (see errors)."
+        )
+    for name in ("large_partitions", "large_rows", "large_cells"):
+        rows = large_evidence[name]
+        if rows:
+            large_section.append(f"- system.{name}: {len(rows)} matching row(s) in the bounded sample.")
+    section.extend(large_section)
+    section.append("")
+
+    slow_section = ["### Slow-query correlation (bounded node-local sample)"]
+    if not aggregates:
+        slow_section.append("- system_traces.node_slow_log evidence was unavailable or had no qualifying recent rows.")
+    for aggregate in aggregates:
+        if aggregate.keyspace != keyspace or (table and aggregate.table != table):
+            continue
+        table_name = aggregate.table or "unknown"
+        columns = _scylladb_table_columns(snapshot["columns"], keyspace, table_name)
+        partition_keys = _scylladb_partition_keys(columns)
+        _, findings = _scylladb_pattern_summary(aggregate, partition_keys)
+        slow_section.extend(
+            [
+                f"- {table_name}: runs={aggregate.run_count}; total={aggregate.total_duration_ms:.1f}ms; p99={aggregate.p99_duration_ms:.1f}ms.",
+                *(f"  - {finding}" for finding in findings),
+            ]
+        )
+    if not any(item.keyspace == keyspace and (not table or item.table == table) for item in aggregates):
+        slow_section.append("- No matching slow-query aggregate was found for the selected table(s) in this bounded sample.")
+    section.extend(slow_section)
+    section.append("")
+
+    evidence_section = ["### Nodetool evidence"]
+    histograms: dict[str, list[dict[str, float | str]]] = {}
+    if not tablestats:
+        evidence_section.append("- nodetool tablestats: unavailable or not parseable (see errors).")
+    for table_name, _row in ordered:
+        stats = _scylladb_matching_tablestats(tablestats, keyspace, table_name)
+        if stats:
+            selected_labels = [
+                f"{name}={stats[name]}"
+                for name in (
+                    "number of partitions (estimate)",
+                    "average partition size",
+                    "maximum partition size",
+                    "space used (live), total",
+                )
+                if name in stats
+            ]
+            evidence_section.append(f"- nodetool tablestats {keyspace}.{table_name}: {'; '.join(selected_labels) or 'labels unavailable'}.")
+    for table_name in sorted(histogram_targets):
+        try:
+            output = _run_nodetool(
+                target_namespace,
+                target_pod_name,
+                ["nodetool", "tablehistograms", f"{keyspace}.{table_name}"],
+                container,
+            )
+            histogram = _parse_nodetool_histogram(output)
+            histograms[table_name] = histogram
+            evidence_section.append(
+                f"- nodetool tablehistograms {keyspace}.{table_name}: {_scylladb_redacted_text(json.dumps(histogram), 400)}."
+            )
+        except Exception as exc:
+            errors.append(
+                f"{label}: nodetool tablehistograms {keyspace}.{table_name} unavailable: {_scylladb_redacted_text(exc, 200)}"
+            )
+    section.extend(evidence_section)
+    section.append("")
+
+    recommendation_section = ["### Evidence-linked advisory recommendations"]
+    recommendation_count = 0
+    for table_name, row in ordered:
+        columns = _scylladb_table_columns(snapshot["columns"], keyspace, table_name)
+        indexes = [
+            row
+            for row in snapshot["indexes"]
+            if str(row.get("keyspace_name", "")) == keyspace and str(row.get("table_name", "")) == table_name
+        ]
+        views = [
+            row
+            for row in snapshot["views"]
+            if str(row.get("keyspace_name", "")) == keyspace and str(row.get("base_table_name", "")) == table_name
+        ]
+        histogram = histograms.get(table_name, [])
+        recommendations = _scylladb_data_model_recommendations(
+            keyspace,
+            table_name,
+            table_row=row,
+            columns=columns,
+            indexes=indexes,
+            views=views,
+            large_evidence=large_evidence,
+            histogram=histogram,
+            tablestats=_scylladb_matching_tablestats(tablestats, keyspace, table_name),
+            aggregates=aggregates,
+            replication=replication,
+        )
+        if recommendations:
+            recommendation_section.extend([f"#### {keyspace}.{table_name}", *recommendations[0].render()])
+            for recommendation in recommendations[1:]:
+                recommendation_section.extend(recommendation.render())
+            recommendation_count += len(recommendations)
+    if not recommendation_count:
+        recommendation_section.append(
+            "- No threshold-crossing recommendation was supported by the readable evidence. No change was applied."
+        )
+    section.extend(recommendation_section)
+    section.append("")
+    sections.append("\n".join(section))
+
+    report = [
+        "ScyllaDB data-model and query-pattern review (advisory only):",
+        "",
+        *"\n\n".join(sections).splitlines(),
+    ]
+    if errors:
+        report.extend(["Evidence limitations and errors:", *(f"- {error}" for error in errors), ""])
+    report.append("No changes were made; every finding and suggestion is advisory only. No change was applied.")
+    return _scylladb_tool_output(
+        tool,
+        "\n".join(report),
+        mode,
+        metadata={
+            "keyspace": keyspace,
+            "namespace": namespace,
+            "pod": pod,
+            "table": table,
+            "tables_reviewed": len(table_rows),
+            "recommendations": recommendation_count,
         },
     )
