@@ -23,9 +23,9 @@ Cloud AI Copilots is a multi-agent platform that combines specialized AI agents 
 - 🕵️ **Intelligent investigation** - Root cause analysis for pod failures and deployment issues
 - 💡 **Remediation suggestions** - Actionable fix recommendations with kubectl commands
 - 💰 **Integrated cost analysis** - Namespace and cluster cost estimation via A2A
-- 🗄️ **Idle database cost assessment** - Metrics-only MySQL, MariaDB, Redis, and Valkey review with safety risks and operator approvals
+- 🗄️ **Idle database cost assessment** - Metrics-only MySQL, MariaDB, Redis, Valkey, ClickHouse, and ScyllaDB review with safety risks and operator approvals
 - 📊 **Database metrics trends** - Metrics-only ClickHouse, Redis/Valkey, and ScyllaDB trends, bounded snapshots, and stable DBA JSON envelopes
-- 🧭 **Idle database workflow** - Delegates DBA metrics-only assessment and optional Kubernetes context, then passes the exact JSON envelope to Cost Copilot for per-workload or ClickHouse cluster-level attribution and advisory savings
+- 🧭 **Idle database workflow** - Delegates DBA metrics-only assessment and optional Kubernetes context, then passes the exact JSON envelope to Cost Copilot for per-workload or ClickHouse/ScyllaDB cluster-level attribution and advisory savings
 
 ### Cost Copilot
 - 💸 **Idle resource detection** - Find unused VMs, disks, IPs, and load balancers

@@ -127,6 +127,12 @@ Set `DBA_SCYLLADB_METRICS_PROJECT_ID` to identify a dedicated monitoring project
 
 Both tools retain only selected numeric evidence. They do not persist credentials, secrets, application data, CQL, argv, or raw command output. JSON uses the stable `cloud-copilot.dba.scylladb.v1` envelope with `generated_at`, `tool`, `status`, `data.report`, bounded `metadata`, and secret-redacted `errors`.
 
+## Idle-cost assessment
+
+`collect_database_idle_assessment(db_type="scylladb")` reuses the existing Scylla metric aliases and the shared Cloud Monitoring/GMP reader. The decision unit is the `scylla/cluster` (or generic StatefulSet) with an optional datacenter sub-unit. A candidate requires every member node to pass work, coverage, eligibility, and safety evidence; one busy node blocks the unit, and one node is only a right-sizing note requiring owner approval.
+
+Work combines coordinator reads/writes, CQL batches, and Alternator request rates. System-keyspace-labeled coordinator traffic is excluded; when labels cannot identify driver polling, set `DBA_IDLE_EXPORTER_BASELINE_OPS_PER_SEC`. CPU classification uses `scylla_reactor_utilization`, while container CPU/memory is context. Running repair, active streaming, pending hints, and heavy compaction are blockers. Scylla Manager pods are protected cost; CDC, Alternator, materialized views, and cross-DC consumers are approval/evidence items, and local-SSD clusters cannot model stop/schedule savings.
+
 ## Remediation recommendations
 
 `get_scylladb_remediation_recommendations(namespace, pod, keyspace=None, include_partition_sampling=True, output_mode="human")` correlates the existing bounded evidence collectors on one database node. It is diagnostic-only and adds no CQL template or nodetool subcommand. It reuses the slow-query, schema/large-partition, compaction/repair, resource/shard, topology, and workload evidence paths; a missing source remains an explicit evidence gap rather than an assumption.

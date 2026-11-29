@@ -43,6 +43,8 @@ export const AGENT_CONFIGS: AgentConfig[] = [
       'Pod and deployment management',
       'Real-time troubleshooting',
       'MySQL and MariaDB slow-query logs',
+      'ClickHouse, ScyllaDB, Redis, and Valkey metrics trends',
+      'Cluster and datacenter idle-cost assessments',
       'MySQL query plans and index recommendations',
       'Resource optimization',
       'Multi-cluster support'
@@ -58,7 +60,7 @@ export const AGENT_CONFIGS: AgentConfig[] = [
     id: 'dba-copilot',
     name: 'dba-copilot',
     displayName: 'DBA Copilot',
-    description: 'Reads MySQL/MariaDB slow-query evidence and reports read-only Redis/Valkey diagnostics, metrics trends, and snapshot deltas without changing databases.',
+    description: 'Reads MySQL/MariaDB slow-query evidence and reports read-only ClickHouse, Redis/Valkey, and ScyllaDB diagnostics, metrics trends, and idle-cost evidence without changing databases.',
     baseUrl: K8S_COPILOT_URL,
     webUrl: `${K8S_COPILOT_URL}/dev-ui`,
     features: [
@@ -66,6 +68,8 @@ export const AGENT_CONFIGS: AgentConfig[] = [
       'Recent database diagnostics',
       'Query plan guidance',
       'Redis/Valkey metrics trends and snapshot diffs',
+      'ScyllaDB metrics trends and snapshot diffs',
+      'ClickHouse and ScyllaDB cluster idle-cost evidence',
       'Read-only database inspection'
     ],
     architecture: {

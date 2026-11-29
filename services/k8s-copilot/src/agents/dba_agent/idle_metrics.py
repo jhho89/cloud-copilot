@@ -12,8 +12,9 @@ from kubernetes import client, config
 
 
 SCHEMA_VERSION = "cloud-copilot.dba.idle-cost.v1"
-SUPPORTED_DATABASE_TYPES = ("mysql", "mariadb", "redis", "valkey", "clickhouse")
+SUPPORTED_DATABASE_TYPES = ("mysql", "mariadb", "redis", "valkey", "clickhouse", "scylladb")
 REDIS_DATABASE_TYPES = {"redis", "valkey"}
+SCYLLA_DATABASE_TYPES = {"scylladb", "scylla"}
 
 _GKE_CPU_REQUEST = "kubernetes.io/container/cpu/request_utilization"
 _GKE_CPU_LIMIT = "kubernetes.io/container/cpu/limit_utilization"
@@ -144,6 +145,72 @@ CLICKHOUSE_METRIC_KINDS = {
     "connected_clients": "gauge",
     "merges_running": "gauge",
 }
+SCYLLA_IDLE_METRIC_ALIASES: dict[str, tuple[str, ...]] = {
+    "read_requests_total": (
+        "scylla_storage_proxy_coordinator_reads_local_node",
+        "scylla_storage_proxy_coordinator_read_requests",
+    ),
+    "write_requests_total": (
+        "scylla_storage_proxy_coordinator_writes_local_node",
+        "scylla_storage_proxy_coordinator_write_requests",
+    ),
+    "cql_query_requests_total": ("scylla_transport_query_requests",),
+    "cql_execute_requests_total": ("scylla_transport_execute_requests",),
+    "cql_batch_requests_total": ("scylla_transport_batch_requests",),
+    "alternator_requests_total": (
+        "scylla_alternator_batch_get_item_requests",
+        "scylla_alternator_batch_write_item_requests",
+        "scylla_alternator_delete_item_requests",
+        "scylla_alternator_get_item_requests",
+        "scylla_alternator_put_item_requests",
+        "scylla_alternator_query_requests",
+        "scylla_alternator_scan_requests",
+        "scylla_alternator_update_item_requests",
+    ),
+    "reactor_utilization": ("scylla_reactor_utilization",),
+    "connections": (
+        "scylla_transport_current_connections",
+        "scylla_transport_cql_connections",
+        "scylla_total_connection",
+    ),
+    "pending_compactions": ("scylla_compaction_manager_pending_compactions",),
+    "running_compactions": ("scylla_compaction_manager_compactions",),
+    "repair_running": (
+        "scylla_repair_running_node_level",
+        "scylla_repair_running_shard_level",
+        "scylla_repair_jobs_active",
+    ),
+    "active_streams": (
+        "scylla_stream_manager_active_streams",
+        "scylla_stream_active_connections",
+    ),
+    "pending_hints": (
+        "scylla_hints_manager_pending",
+        "scylla_hints_manager_pending_bytes",
+    ),
+    "hints_written_total": ("scylla_hints_manager_written",),
+    "hints_sent_total": (
+        "scylla_hints_manager_sent_total",
+        "scylla_hints_manager_sent",
+    ),
+}
+SCYLLA_IDLE_METRIC_KINDS = {
+    "read_requests_total": "counter",
+    "write_requests_total": "counter",
+    "cql_query_requests_total": "counter",
+    "cql_execute_requests_total": "counter",
+    "cql_batch_requests_total": "counter",
+    "alternator_requests_total": "counter",
+    "reactor_utilization": "gauge",
+    "connections": "gauge",
+    "pending_compactions": "gauge",
+    "running_compactions": "gauge",
+    "repair_running": "gauge",
+    "active_streams": "gauge",
+    "pending_hints": "gauge",
+    "hints_written_total": "counter",
+    "hints_sent_total": "counter",
+}
 REDIS_METRIC_KINDS = {
     "work_total": "counter",
     "instantaneous_work_rate": "gauge",
@@ -267,7 +334,45 @@ DATABASE_PROFILES: dict[str, DatabaseMetricProfile] = {
         ),
         backup_names=("clickhouse-backup", "clickhouse_backup", "backup", "dump", "snapshot"),
     ),
+    "scylladb": DatabaseMetricProfile(
+        db_type="scylladb",
+        aliases=SCYLLA_IDLE_METRIC_ALIASES,
+        kinds=SCYLLA_IDLE_METRIC_KINDS,
+        required_metrics=(
+            "read_requests_total",
+            "write_requests_total",
+            "reactor_utilization",
+            "connections",
+            "pending_compactions",
+            "running_compactions",
+            "repair_running",
+            "active_streams",
+            "pending_hints",
+        ),
+        work_metrics=(
+            "read_requests_total",
+            "write_requests_total",
+            "cql_batch_requests_total",
+            "alternator_requests_total",
+        ),
+        active_thread_metric=None,
+        exporter_identities=(
+            "scylladb-monitoring",
+            "scylla-monitoring",
+        ),
+        exporter_recommendation="existing ScyllaDB Monitoring, native Scylla Prometheus, ServiceMonitor, or GMP pipeline",
+        role_label_keys=(
+            "scylla/datacenter",
+            "scylla/cluster",
+            "scylla/rack",
+            "app.kubernetes.io/component",
+        ),
+        backup_names=("scylla-manager", "scylla-backup", "backup", "dump", "snapshot"),
+    ),
 }
+_SCYLLADB_SYSTEM_KEYSPACES = frozenset(
+    {"system", "system_schema", "system_auth", "system_distributed", "system_traces", "system_metrics"}
+)
 
 
 class MetricsProjectMissingError(RuntimeError):
@@ -632,7 +737,10 @@ def _matches_profile(pod: Any, db_type: str) -> bool:
     values.extend(str(key) for key in labels)
     values.extend(str(value) for value in labels.values())
     values.extend(_container_identity(container) for container in database_side)
-    return db_type in " ".join(values).lower()
+    joined = " ".join(values).lower()
+    if db_type in SCYLLA_DATABASE_TYPES:
+        return "scylladb" in joined or "scylla" in joined
+    return db_type in joined
 
 
 def _labels(pod: Any) -> dict[str, str]:
@@ -644,6 +752,10 @@ def _annotations(pod: Any) -> dict[str, str]:
 
 
 def _role(labels: Mapping[str, str], profile: DatabaseMetricProfile) -> str:
+    if profile.db_type == "scylladb":
+        # ScyllaDB peers do not have a primary/replica role; cluster membership is
+        # the topology decision and every member is assessed together.
+        return "cluster_member"
     aliases = {"master": "primary", "primary": "primary", "leader": "primary", "replica": "replica", "slave": "replica"}
     for key in profile.role_label_keys:
         value = str(labels.get(key, "")).strip().lower()
@@ -1245,6 +1357,386 @@ def _clickhouse_cluster_work_evidence(
     return query_work, insert_work, query_idle and insert_active
 
 
+def _scylladb_keyspace(sample_labels: Mapping[str, str]) -> str:
+    return next(
+        (
+            str(sample_labels.get(name, "")).strip().lower()
+            for name in ("keyspace", "ks", "keyspace_name", "keyspace-name")
+            if str(sample_labels.get(name, "")).strip()
+        ),
+        "",
+    )
+
+
+def _scylladb_non_system_work_metric(metrics: Mapping[str, dict[str, Any]], logical: str) -> dict[str, Any]:
+    metric = metrics.get(logical)
+    if not metric:
+        return {}
+    result = dict(metric)
+    result["samples"] = [
+        sample for sample in metric.get("samples", []) if _scylladb_keyspace(sample.labels) not in _SCYLLADB_SYSTEM_KEYSPACES
+    ]
+    if _scylladb_keyspace(metric.get("labels", {})) in _SCYLLADB_SYSTEM_KEYSPACES:
+        result["samples"] = []
+    return result
+
+
+def _scylladb_hourly_counter_rates(
+    metric: Optional[dict[str, Any]],
+    start_time: datetime,
+    end_time: datetime,
+) -> tuple[dict[datetime, float], int]:
+    """Return differenced counter rates per hour for a Scylla work family."""
+    if not metric or not metric.get("samples"):
+        return {}, 0
+    rates: dict[datetime, list[float]] = {}
+    grouped: dict[tuple[tuple[str, str], ...], list[MetricSample]] = {}
+    restarts = 0
+    for sample in metric["samples"]:
+        grouped.setdefault(tuple(sorted(sample.labels.items())), []).append(sample)
+    for series_samples in grouped.values():
+        series_hours: dict[datetime, list[float]] = {}
+        previous: Optional[MetricSample] = None
+        for sample in series_samples:
+            if previous is None:
+                previous = sample
+                continue
+            elapsed = (sample.timestamp - previous.timestamp).total_seconds()
+            if elapsed <= 0:
+                continue
+            if sample.value < previous.value:
+                restarts += 1
+                previous = sample
+                continue
+            series_hours.setdefault(_hour_start(sample.timestamp), []).append(
+                (sample.value - previous.value) / elapsed
+            )
+            previous = sample
+        for hour, values in series_hours.items():
+            rates.setdefault(hour, []).append(sum(values) / len(values))
+    return {hour: sum(values) for hour, values in rates.items()}, restarts
+
+
+def _scylladb_work_evidence(
+    metrics: Mapping[str, dict[str, Any]],
+    start_time: datetime,
+    end_time: datetime,
+    baseline: float = 0.0,
+) -> dict[str, Any]:
+    """Combine non-system read/write, batch, and Alternator request rates."""
+    hourly_rates: dict[datetime, float] = {}
+    restarts = 0
+    for logical in (
+        "read_requests_total",
+        "write_requests_total",
+        "cql_batch_requests_total",
+        "alternator_requests_total",
+    ):
+        metric = _scylladb_non_system_work_metric(metrics, logical)
+        rates, metric_restarts = _scylladb_hourly_counter_rates(metric, start_time, end_time)
+        restarts += metric_restarts
+        for hour, rate in rates.items():
+            hourly_rates[hour] = hourly_rates.get(hour, 0.0) + rate
+    values = [max(0.0, rate - baseline) for rate in (hourly_rates[hour] for hour in sorted(hourly_rates))]
+    p95 = _percentile_95(values)
+    zero_ratio = sum(1 for value in values if value <= 0.0) / len(values) if values else 0.0
+    return {
+        "p95": p95,
+        "zero_work_hour_ratio": zero_ratio,
+        "restarts": restarts,
+        "hours_with_data": len(hourly_rates),
+        "data_gaps": _data_gaps(start_time, end_time, len(hourly_rates)),
+    }
+
+
+def _scylladb_background_blockers(
+    metrics: Mapping[str, dict[str, Any]],
+    start_time: datetime,
+    end_time: datetime,
+) -> list[dict[str, Any]]:
+    blockers: list[dict[str, Any]] = []
+    gauges = {
+        "repair_running": ("running repair", 0.0),
+        "active_streams": ("active streaming", 0.0),
+        "pending_hints": ("pending hints", 0.0),
+    }
+    for logical, (label, threshold) in gauges.items():
+        values = aggregate_hourly(metrics.get(logical), start_time, end_time)["values"]
+        if values and _percentile_95(values) > threshold:
+            blockers.append({"evidence": logical, "reason": label})
+    pending_threshold = max(0.0, _environment_number("DBA_IDLE_SCYLLA_PENDING_COMPACTIONS", 20.0, minimum=0.0))
+    pending_values = aggregate_hourly(metrics.get("pending_compactions"), start_time, end_time)["values"]
+    if pending_values and _percentile_95(pending_values) > pending_threshold:
+        blockers.append({"evidence": "pending_compactions", "reason": f"heavy background compaction ({pending_threshold:g} pending)"})
+    running_threshold = max(0.0, _environment_number("DBA_IDLE_SCYLLA_RUNNING_COMPACTIONS", 10.0, minimum=0.0))
+    running_values = aggregate_hourly(metrics.get("running_compactions"), start_time, end_time)["values"]
+    if running_values and _percentile_95(running_values) > running_threshold:
+        blockers.append({"evidence": "running_compactions", "reason": f"heavy background compaction ({running_threshold:g} running)"})
+    return blockers
+
+
+def _scylladb_cluster_name(pod: Any) -> str:
+    labels = _labels(pod)
+    _, controller_name = _controller_context(pod)
+    return _first_label(
+        labels,
+        (
+            "scylla/cluster",
+            "cluster_name",
+            "cluster",
+            "app.kubernetes.io/cluster",
+            "app.kubernetes.io/instance",
+        ),
+    ) or controller_name or "default"
+
+
+def _scylladb_datacenter(pod: Any) -> str:
+    labels = _labels(pod)
+    return _first_label(labels, ("scylla/datacenter", "datacenter", "data-center", "topology.kubernetes.io/region"))
+
+
+def _scylladb_member_record(pod: Any) -> dict[str, Any]:
+    controller_type, controller_name = _controller_context(pod)
+    metadata = getattr(pod, "metadata", None)
+    return {
+        "namespace": str(getattr(metadata, "namespace", "") or ""),
+        "pod": str(getattr(metadata, "name", "") or ""),
+        "controller_name": controller_name,
+        "controller_type": controller_type,
+        "role": "cluster_member",
+        "datacenter": _scylladb_datacenter(pod),
+        "rack": _first_label(_labels(pod), ("scylla/rack", "rack", "rack_name", "topology.kubernetes.io/zone")),
+    }
+
+
+def _scylladb_is_manager_container(container: Any) -> bool:
+    identity = _container_identity(container).replace("-", " ")
+    if "manager agent" in identity:
+        return False
+    return "scylla manager" in identity or identity.startswith("scylla manager ")
+
+
+def _scylladb_is_database_container(container: Any) -> bool:
+    identity = _container_identity(container)
+    return "scylla" in identity and "manager" not in identity
+
+
+def _scylladb_is_manager_pod(pod: Any) -> bool:
+    containers = list(getattr(getattr(pod, "spec", None), "containers", None) or [])
+    return any(_scylladb_is_manager_container(item) for item in containers) and not any(
+        _scylladb_is_database_container(item) for item in containers
+    )
+
+
+def _scylladb_manager_members(pods: Iterable[Any]) -> list[dict[str, Any]]:
+    members: list[dict[str, Any]] = []
+    for pod in pods:
+        if not _scylladb_is_manager_pod(pod):
+            continue
+        controller_type, controller_name = _controller_context(pod)
+        metadata = getattr(pod, "metadata", None)
+        members.append(
+            {
+                "namespace": str(getattr(metadata, "namespace", "") or ""),
+                "pod": str(getattr(metadata, "name", "") or ""),
+                "controller_name": controller_name or "scylla-manager",
+                "controller_type": controller_type or "StatefulSet",
+                "role": "protected_scylla_manager",
+            }
+        )
+    return members
+
+
+def _scylladb_backup_field_paths(value: Any, path: str = "") -> list[str]:
+    paths: list[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            child_path = f"{path}.{key}" if path else str(key)
+            if any(term in str(key).lower() for term in ("backup", "snapshot", "retention")):
+                paths.append(child_path)
+            paths.extend(_scylladb_backup_field_paths(item, child_path))
+    elif isinstance(value, list):
+        for index, item in enumerate(value[:10]):
+            paths.extend(_scylladb_backup_field_paths(item, f"{path}[{index}]"))
+    return paths
+
+
+def _scylladb_crd_backup_evidence(core: Any, namespaces: Iterable[str]) -> dict[str, Any]:
+    """Read optional ScyllaCluster backup-spec hints without exposing credentials."""
+    result = {
+        "status": "unavailable",
+        "reason": "ScyllaCluster CRD access or backup specs were not available",
+        "resources": [],
+        "field_paths": [],
+        "schedules": [],
+    }
+    try:
+        from kubernetes import client
+
+        custom = client.CustomObjectsApi(core.api_client)
+        for namespace in sorted(set(namespaces)):
+            for plural in ("scyllaclusters", "scylladbclusters"):
+                try:
+                    response = custom.list_namespaced_custom_object(
+                        group="scylla.scylladb.com",
+                        version="v1",
+                        namespace=namespace,
+                        plural=plural,
+                    )
+                except Exception:
+                    continue
+                for resource in (response.get("items") or [])[:10]:
+                    metadata = resource.get("metadata") or {}
+                    spec = resource.get("spec") or {}
+                    paths = _scylladb_backup_field_paths(spec)
+                    result["resources"].append(
+                        {
+                            "group": "scylla.scylladb.com",
+                            "plural": plural,
+                            "namespace": namespace,
+                            "name": str(metadata.get("name", "") or ""),
+                        }
+                    )
+                    result["field_paths"].extend(paths)
+                    schedule = spec.get("schedule") if isinstance(spec.get("schedule"), str) else ""
+                    if schedule:
+                        result["schedules"].append(schedule)
+        if result["resources"]:
+            result["status"] = "available" if result["field_paths"] else "no_backup_specs"
+            result["reason"] = "" if result["field_paths"] else "ScyllaCluster resources did not contain backup fields"
+            result["resources"] = result["resources"][:10]
+            result["field_paths"] = sorted(set(result["field_paths"]))[:50]
+    except Exception as exc:
+        result["reason"] = f"ScyllaCluster CRD access unavailable: {exc}"
+    return result
+
+
+def _scylladb_storage_kind(
+    pod: Any,
+    claims: Iterable[Any],
+) -> tuple[str, list[dict[str, str]]]:
+    claims = list(claims)
+    wanted = set(_volume_claims(pod))
+    evidence: list[dict[str, str]] = []
+    for claim in claims:
+        metadata = getattr(claim, "metadata", None)
+        name = str(getattr(metadata, "name", "") or "")
+        if name not in wanted:
+            continue
+        spec = getattr(claim, "spec", None)
+        annotations = dict(getattr(metadata, "annotations", None) or {})
+        storage_class = str(getattr(spec, "storage_class_name", "") or "")
+        csi = dict(getattr(spec, "csi", None) or {})
+        driver = str(csi.get("driver", "") or "")
+        selected_node = _first_label(annotations, ("volume.kubernetes.io/selected-node", "pv.kubernetes.io/selected-node"))
+        is_local = any(term in f"{storage_class} {driver}".lower() for term in ("local", "hostpath")) or bool(selected_node)
+        evidence.append(
+            {
+                "name": name,
+                "storage_class": storage_class,
+                "csi_driver": driver,
+                "selected_node": selected_node,
+                "kind": "local_ssd" if is_local else ("network_storage" if storage_class or driver else "unknown"),
+            }
+        )
+    if not wanted:
+        return "unknown", evidence
+    kinds = [item["kind"] for item in evidence]
+    if "local_ssd" in kinds:
+        return "local_ssd", evidence
+    if kinds and all(kind == "network_storage" for kind in kinds):
+        return "network_storage", evidence
+    return "unknown", evidence
+
+
+def _scylladb_cluster_assessment(workloads: list[dict[str, Any]]) -> dict[str, Any]:
+    statuses = [str(workload.get("classification", "blocked")) for workload in workloads]
+    if "active" in statuses:
+        classification = "active"
+        reasons = ["at least one ScyllaDB node has active work or background-work evidence"]
+    elif len(statuses) > 1 and all(status == "candidate" for status in statuses):
+        classification = "candidate"
+        reasons = ["every ScyllaDB node in the cluster/datacenter meets idle thresholds and eligibility"]
+    else:
+        classification = "blocked"
+        reasons = sorted(
+            {
+                reason
+                for workload in workloads
+                for reason in workload.get("classification_reasons", [])
+            }
+        ) or ["no ScyllaDB node met the complete candidate evidence"]
+        if len(statuses) == 1:
+            reasons.append("single-node ScyllaDB topology requires owner-approved right-sizing and is not a stop/schedule candidate")
+    counts = {status: statuses.count(status) for status in sorted(set(statuses))}
+    return {
+        "classification": classification,
+        "classification_reasons": reasons,
+        "member_counts": counts,
+        "member_classifications": [
+            {
+                "namespace": workload["namespace"],
+                "pod": workload["pod"],
+                "classification": workload["classification"],
+                "classification_reasons": workload["classification_reasons"],
+            }
+            for workload in workloads
+        ],
+    }
+
+
+def _scylladb_datacenter_assessments(workloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for workload in workloads:
+        grouped.setdefault(str(workload.get("datacenter", "") or ""), []).append(workload)
+    results = []
+    for datacenter in sorted(grouped):
+        assessment = _scylladb_cluster_assessment(grouped[datacenter])
+        if grouped[datacenter] and len(grouped[datacenter]) > 1:
+            assessment["classification"] = assessment["classification"]
+        results.append(
+            {
+                "datacenter": datacenter or "unknown",
+                **assessment,
+            }
+        )
+    return results
+
+
+def _scylladb_approval_risks(workloads: list[dict[str, Any]], datacenters: set[str]) -> dict[str, Any]:
+    local_nodes = [
+        {"namespace": workload["namespace"], "pod": workload["pod"], "storage_kind": workload.get("storage_kind", "unknown")}
+        for workload in workloads
+        if workload.get("storage_kind") == "local_ssd"
+    ]
+    alternator_nodes = [
+        {"namespace": workload["namespace"], "pod": workload["pod"], "p95_requests_per_second": workload["scylla"].get("p95_alternator_requests_per_second")}
+        for workload in workloads
+        if workload.get("scylla", {}).get("p95_alternator_requests_per_second")
+    ]
+    return {
+        "local_ssd_nodes": local_nodes,
+        "alternator": {
+            "status": "observed" if alternator_nodes else "unobserved",
+            "nodes": alternator_nodes,
+            "reason": "" if alternator_nodes else "no Alternator request-rate series was available",
+        },
+        "cdc": {
+            "status": "unavailable",
+            "reason": "CDC table/schema evidence is not supplied by this metrics-only assessment",
+        },
+        "materialized_views": {
+            "status": "unavailable",
+            "reason": "materialized-view schema evidence is not supplied by this metrics-only assessment",
+        },
+        "cross_datacenter_consumers": {
+            "status": "unavailable" if len(datacenters) <= 1 else "topology_evidence",
+            "reason": "" if len(datacenters) > 1 else "only one datacenter was observed; consumer ownership still requires review",
+            "datacenters": sorted(datacenters),
+        },
+    }
+
+
 def _pvc_evidence(
     claims: Iterable[Any],
     claimed_names: Iterable[str],
@@ -1284,7 +1776,9 @@ def _risk_fields(
         risks.append("persistent_data")
     if not backup_known:
         risks.append("backup_schedule_unknown")
-    if role == "replica":
+    if profile.db_type == "scylladb":
+        pass  # ScyllaDB is peer-oriented and every cluster member is assessed as a unit.
+    elif role == "replica":
         risks.append("replication_failover_role")
     elif role != "primary":
         # Without an explicit role label a failover-serving replica cannot be ruled out.
@@ -1349,9 +1843,14 @@ def _workload_record(
         insert_work = _clickhouse_insert_work_evidence(filtered, start_time, end_time, thresholds.get("work_baseline_ops_per_sec", 0.0))
         if insert_work["p95"] is not None and (work["p95"] is None or insert_work["p95"] > work["p95"]):
             work = {**work, "p95": insert_work["p95"]}
+    elif profile.db_type == "scylladb":
+        work = _scylladb_work_evidence(filtered, start_time, end_time, thresholds.get("work_baseline_ops_per_sec", 0.0))
     active_threads = _active_thread_evidence(filtered, profile, start_time, end_time)
     cpu_p95 = _p95_metric("cpu_request", pod_kubernetes_metrics, start_time, end_time)
     memory_p95 = _p95_metric("memory_request", pod_kubernetes_metrics, start_time, end_time)
+    reactor_p95 = _p95_metric("reactor_utilization", filtered, start_time, end_time) if profile.db_type == "scylladb" else None
+    if profile.db_type == "scylladb":
+        cpu_p95 = reactor_p95
     network_sent = _p95_metric("network_sent", pod_kubernetes_metrics, start_time, end_time)
     network_received = _p95_metric("network_received", pod_kubernetes_metrics, start_time, end_time)
     owner, environment = _owner_and_environment(pod, namespace_labels, namespace)
@@ -1374,6 +1873,15 @@ def _workload_record(
         backup_active,
     )
     classification, reasons = _classification(profile, filtered, work, active_threads, cpu_p95, thresholds, risks)
+    background_blockers = _scylladb_background_blockers(filtered, start_time, end_time) if profile.db_type == "scylladb" else []
+    if background_blockers:
+        risks.extend(f"scylladb_background_work:{item['evidence']}" for item in background_blockers if f"scylladb_background_work:{item['evidence']}" not in risks)
+        classification = "blocked"
+        reasons.extend(
+            f"ScyllaDB {item['reason']} is present; wait until background work settles"
+            for item in background_blockers
+        )
+        reasons = list(dict.fromkeys(reasons))
     workload_missing_metrics = sorted(
         logical for logical in profile.required_metrics if not filtered.get(logical, {}).get("samples")
     )
@@ -1388,6 +1896,16 @@ def _workload_record(
     if not workload_has_metrics:
         recommendation = f"Install or enable an existing {profile.exporter_recommendation}; do not use pod/exec as a metrics fallback."
     eligibility_evidence = f"{eligibility_source}={eligibility_value}" if eligibility_source else ""
+    storage_kind, storage_evidence = (
+        _scylladb_storage_kind(pod, claims_by_namespace.get(namespace, []))
+        if profile.db_type == "scylladb"
+        else ("unknown", [])
+    )
+    alternator_p95 = (
+        _p95_metric("alternator_requests_total", filtered, start_time, end_time)
+        if profile.db_type == "scylladb"
+        else None
+    )
     return {
         "namespace": namespace,
         "pod": pod_name,
@@ -1415,6 +1933,18 @@ def _workload_record(
         "metrics_prerequisite": "missing_exporter" if not workload_has_metrics else "none",
         "data_gaps_hours": work.get("data_gaps", 0),
         "exporters": _exporter_discovery(pod, profile),
+        "datacenter": _scylladb_datacenter(pod) if profile.db_type == "scylladb" else "",
+        "storage_kind": storage_kind,
+        "scylla": (
+            {
+                "p95_reactor_utilization": reactor_p95,
+                "p95_alternator_requests_per_second": alternator_p95,
+                "background_blockers": background_blockers,
+                "storage_evidence": storage_evidence,
+            }
+            if profile.db_type == "scylladb"
+            else {}
+        ),
         "kubernetes": {
             **node,
             "resource_envelope": _container_envelope(pod, profile.db_type),
@@ -1548,7 +2078,7 @@ def collect_database_idle_assessment(
     try:
         normalized_type = str(db_type or "").strip().lower()
         if normalized_type not in SUPPORTED_DATABASE_TYPES:
-            raise ValueError("Unsupported database type: use mysql, mariadb, redis, or valkey.")
+            raise ValueError("Unsupported database type: use mysql, mariadb, redis, valkey, clickhouse, or scylladb.")
         if output_mode not in {"json", "human"}:
             raise ValueError("Invalid output_mode: use 'json' or 'human'.")
         try:
@@ -1576,6 +2106,7 @@ def collect_database_idle_assessment(
             for item in pods
             if _matches_profile(item, normalized_type)
             and not (normalized_type == "clickhouse" and _clickhouse_is_keeper_pod(item))
+            and not (normalized_type in SCYLLA_DATABASE_TYPES and _scylladb_is_manager_pod(item))
         ]
         if pod:
             matching_pods = [
@@ -1670,6 +2201,7 @@ def collect_database_idle_assessment(
         ingest_only = False
         cluster_backup: dict[str, Any] = {}
         approval_risks: dict[str, list[dict[str, str]]] = {}
+        datacenters: set[str] = set()
         if normalized_type == "clickhouse":
             server_clusters = _clickhouse_server_clusters(matching_pods)
             cluster_key = next(iter(server_clusters), ("", ""))
@@ -1717,6 +2249,33 @@ def collect_database_idle_assessment(
                 cluster_assessment["classification_reasons"] = sorted(
                     set(cluster_assessment["classification_reasons"]) | {"cluster backup schedule is unknown"}
                 )
+        if normalized_type in SCYLLA_DATABASE_TYPES:
+            cluster_name = _scylladb_cluster_name(matching_pods[0]) if matching_pods else ""
+            scylla_namespace = str(getattr(getattr(matching_pods[0], "metadata", None), "namespace", "") or "") if matching_pods else ""
+            cluster_id = f"{scylla_namespace}:{cluster_name}" if matching_pods and cluster_name else ""
+            datacenters = {_scylladb_datacenter(item) for item in matching_pods}
+            protected_members = _scylladb_manager_members(pods)
+            cluster_members = [_scylladb_member_record(item) for item in matching_pods]
+            cluster_assessment = _scylladb_cluster_assessment(workloads)
+            approval_risks = _scylladb_approval_risks(workloads, datacenters)
+            cluster_backup, cluster_backup_known, cluster_backup_active = _backup_evidence(
+                backup_cronjobs,
+                scylla_namespace,
+                _labels(matching_pods[0]) if matching_pods else {},
+                "",
+                profile,
+                _controller_context(matching_pods[0])[1] if matching_pods else "",
+            )
+            cluster_backup = {
+                **cluster_backup,
+                "manager_members": protected_members,
+                "recent_successful_backup": {"status": "unavailable", "reason": "recent Scylla Manager task timing was not available"},
+            }
+            if not cluster_backup_known and not cluster_backup_active:
+                cluster_assessment["classification"] = "blocked"
+                cluster_assessment["classification_reasons"] = sorted(
+                    set(cluster_assessment["classification_reasons"]) | {"cluster backup schedule is unknown"}
+                )
         # Per-workload gaps: a pod with no series is not covered by another pod's series.
         missing_metrics = sorted({logical for workload in workloads for logical in workload["missing_metrics"]})
         exporter_discovered = bool(workloads and any(_exporter_discovery(item, profile) for item in matching_pods))
@@ -1748,6 +2307,7 @@ def collect_database_idle_assessment(
                 {
                     "assessment_unit": "cluster",
                     "cluster_id": cluster_id,
+                    "datacenter": next(iter(sorted(datacenters)), "") if len(datacenters) == 1 else "",
                     "cluster_members": cluster_members,
                     "protected_members": protected_members,
                     "ingest_only": ingest_only,
@@ -1758,6 +2318,23 @@ def collect_database_idle_assessment(
                     },
                     "cluster_backup_evidence": cluster_backup,
                     "approval_risks": approval_risks,
+                }
+            )
+        if normalized_type in SCYLLA_DATABASE_TYPES:
+            payload["metadata"].update(
+                {
+                    "assessment_unit": "cluster",
+                    "cluster_id": cluster_id,
+                    "cluster_members": cluster_members,
+                    "protected_members": protected_members,
+                    "cluster_assessment": cluster_assessment,
+                    "datacenter_assessments": _scylladb_datacenter_assessments(workloads),
+                    "cluster_backup_evidence": {
+                        **cluster_backup,
+                        "crd_backup_specs": _scylladb_crd_backup_evidence(core, namespaces),
+                    },
+                    "approval_risks": approval_risks,
+                    "cpu_evidence_metric": "reactor_utilization",
                 }
             )
         return json.dumps(payload, sort_keys=True, separators=(",", ":")) if output_mode == "json" else _render_human(payload)

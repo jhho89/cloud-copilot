@@ -10,7 +10,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Optional
 
-from .idle_metrics import MetricSample, read_monitoring_series, resolve_metrics_project_id
+from .idle_metrics import (
+    SCYLLA_IDLE_METRIC_ALIASES,
+    SCYLLA_IDLE_METRIC_KINDS,
+    MetricSample,
+    read_monitoring_series,
+    resolve_metrics_project_id,
+)
 
 
 SCYLLADB_STRUCTURED_SCHEMA_VERSION = "cloud-copilot.dba.scylladb.v1"
@@ -58,18 +64,8 @@ _SCYLLA_OPEN_AUTHORIZER = {
     "org.apache.cassandra.auth.AllowAllAuthorizer",
 }
 
-SCYLLADB_METRIC_ALIASES: dict[str, tuple[str, ...]] = {
-    "read_requests_total": (
-        "scylla_storage_proxy_coordinator_reads_local_node",
-        "scylla_storage_proxy_coordinator_read_requests",
-    ),
-    "write_requests_total": (
-        "scylla_storage_proxy_coordinator_writes_local_node",
-        "scylla_storage_proxy_coordinator_write_requests",
-    ),
-    "cql_query_requests_total": ("scylla_transport_query_requests",),
-    "cql_execute_requests_total": ("scylla_transport_execute_requests",),
-    "cql_batch_requests_total": ("scylla_transport_batch_requests",),
+SCYLLADB_METRIC_ALIASES = {
+    **SCYLLA_IDLE_METRIC_ALIASES,
     "read_latency_summary": (
         "scylla_coordinator_read_latency_summary",
         "scylla_storage_proxy_coordinator_read_latency_summary",
@@ -85,7 +81,6 @@ SCYLLADB_METRIC_ALIASES: dict[str, tuple[str, ...]] = {
     "write_unavailable_total": ("scylla_storage_proxy_coordinator_write_unavailable",),
     "requests_shed_total": ("scylla_transport_requests_shed",),
     "database_reads_shed_total": ("scylla_database_reads_shed_due_to_overload",),
-    "reactor_utilization": ("scylla_reactor_utilization",),
     "cache_hits_total": (
         "scylla_cache_row_hits",
         "scylla_cache_partition_hits",
@@ -95,33 +90,13 @@ SCYLLADB_METRIC_ALIASES: dict[str, tuple[str, ...]] = {
         "scylla_cache_partition_misses",
     ),
     "cache_hit_rate": ("scylla_column_family_cache_hit_rate",),
-    "pending_compactions": (
-        "scylla_compaction_manager_pending_compactions",
-    ),
-    "running_compactions": ("scylla_compaction_manager_compactions",),
-    "hints_written_total": (
-        "scylla_hints_manager_written",
-    ),
-    "hints_sent_total": (
-        "scylla_hints_manager_sent_total",
-        "scylla_hints_manager_sent",
-    ),
     "disk_free_bytes": (
         "node_filesystem_free_bytes",
         "node_filesystem_avail_bytes",
     ),
-    "connections": (
-        "scylla_transport_current_connections",
-        "scylla_transport_cql_connections",
-        "scylla_total_connection",
-    ),
 }
-SCYLLADB_METRIC_KINDS: dict[str, str] = {
-    "read_requests_total": "counter",
-    "write_requests_total": "counter",
-    "cql_query_requests_total": "counter",
-    "cql_execute_requests_total": "counter",
-    "cql_batch_requests_total": "counter",
+SCYLLADB_METRIC_KINDS = {
+    **SCYLLA_IDLE_METRIC_KINDS,
     "read_latency_summary": "gauge",
     "write_latency_summary": "gauge",
     "read_timeouts_total": "counter",
@@ -131,16 +106,10 @@ SCYLLADB_METRIC_KINDS: dict[str, str] = {
     "write_unavailable_total": "counter",
     "requests_shed_total": "counter",
     "database_reads_shed_total": "counter",
-    "reactor_utilization": "gauge",
     "cache_hits_total": "counter",
     "cache_misses_total": "counter",
     "cache_hit_rate": "gauge",
-    "pending_compactions": "gauge",
-    "running_compactions": "gauge",
-    "hints_written_total": "counter",
-    "hints_sent_total": "counter",
     "disk_free_bytes": "gauge",
-    "connections": "gauge",
 }
 
 

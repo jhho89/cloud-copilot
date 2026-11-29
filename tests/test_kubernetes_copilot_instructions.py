@@ -34,3 +34,19 @@ def test_clickhouse_cluster_idle_cost_orchestration_instructions() -> None:
     assert "result.cluster" in instruction
     assert "per-pod transparency rows" in instruction
     assert "never model single-replica removal as savings" in instruction
+
+
+def test_scylla_cluster_idle_cost_orchestration_instructions() -> None:
+    instruction = ORCHESTRATOR.read_text(encoding="utf-8")
+
+    assert 'collect_database_idle_assessment(db_type="scylladb")' in instruction
+    assert "scylla/cluster" in instruction
+    assert "datacenter sub-unit" in instruction
+    assert "reactor_utilization" in instruction
+    assert "container CPU is context only" in instruction
+    assert "Scylla Manager" in instruction
+    assert "local NVMe/SSD" in instruction
+    assert "CDC, Alternator traffic, materialized views" in instruction
+    assert "result.cluster" in instruction
+    assert "per-node transparency rows" in instruction
+    assert "never model single-node removal as savings" in instruction

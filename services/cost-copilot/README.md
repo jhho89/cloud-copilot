@@ -127,7 +127,7 @@ The service account needs:
 - `suggest_committed_use_discounts(project_id)` - CUD opportunities
 - `estimate_cost_savings(summary)` - Calculate potential savings
 - `analyze_storage_costs(project_id)` - Storage optimization guide
-- `estimate_database_cost_impact(idle_assessment, days=30, end_date=None, project_id=None, output_mode="markdown")` - Attribute database billing and model marginal savings for every workload in a DBA envelope; ClickHouse cluster envelopes use one whole-cluster decision
+- `estimate_database_cost_impact(idle_assessment, days=30, end_date=None, project_id=None, output_mode="markdown")` - Attribute database billing and model marginal savings for every workload in a DBA envelope; ClickHouse and ScyllaDB cluster envelopes use one whole-unit decision
 
 ### Database Idle Impact
 
@@ -177,6 +177,15 @@ whole cluster, approved scheduled shutdown, or dedicated/tainted node-pool
 consolidation. Keeper compute is protected. A single replica removal is always
 reported as zero savings and owner-approval right-sizing. Object storage, backups,
 cross-cluster consumers, and missing attribution remain explicit evidence gaps.
+
+For ScyllaDB, the same whole-cluster decision applies across every member node.
+Cost Copilot aggregates billing attribution by member controller/pod, prefers
+dedicated node-pool evidence, and keeps local-SSD billing as protected storage.
+Scylla Manager compute is protected and shown in `protected_costs`.
+`scheduled_shutdown` is `not_applicable` for local-SSD clusters because stopping
+those nodes loses local data. A single node removal is always reported as zero
+savings and owner-approval right-sizing. Datacenter assessments and CPU evidence
+are additive transparency fields.
 
 ## Deployment
 

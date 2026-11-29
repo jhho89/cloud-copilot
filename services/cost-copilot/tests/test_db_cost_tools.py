@@ -511,3 +511,99 @@ def test_clickhouse_active_member_blocks_cluster_savings():
     assert _scenario(cluster, "not_a_cluster_candidate")["status"] == "not_recommended"
     assert cluster["marginal_monthly_savings"]["amount"] == 0.0
     assert _scenario(cluster, "single_replica_removal")["monthly_savings"]["amount"] == 0.0
+
+
+def _scylladb_cluster_envelope():
+    envelope = deepcopy(ENVELOPE)
+    member = deepcopy(envelope["data"]["workloads"][0])
+    member.update(
+        pod="scylla-0",
+        db_type="scylladb",
+        controller_name="prod-dc1",
+        controller_type="StatefulSet",
+        storage_kind="local_ssd",
+    )
+    second = deepcopy(member)
+    second["pod"] = "scylla-1"
+    envelope["data"]["workloads"] = [member, second]
+    envelope["metadata"]["assessment_unit"] = "cluster"
+    envelope["metadata"]["cluster_id"] = "scylla:prod"
+    envelope["metadata"]["cpu_evidence_metric"] = "reactor_utilization"
+    envelope["metadata"]["datacenter"] = ""
+    envelope["metadata"]["datacenter_assessments"] = [
+        {"datacenter": "dc1", "classification": "candidate"},
+        {"datacenter": "dc2", "classification": "candidate"},
+    ]
+    envelope["metadata"]["cluster_members"] = [
+        {"namespace": "scylla", "pod": "scylla-0", "controller_name": "prod-dc1", "controller_type": "StatefulSet"},
+        {"namespace": "scylla", "pod": "scylla-1", "controller_name": "prod-dc1", "controller_type": "StatefulSet"},
+    ]
+    envelope["metadata"]["protected_members"] = [
+        {
+            "namespace": "scylla-manager",
+            "pod": "scylla-manager-0",
+            "controller_name": "scylla-manager",
+            "controller_type": "StatefulSet",
+            "role": "protected_scylla_manager",
+        }
+    ]
+    envelope["metadata"]["cluster_assessment"] = {"classification": "candidate", "classification_reasons": ["all nodes idle"]}
+    envelope["metadata"]["dedicated_node_pool_consolidation"] = {
+        "dedicated_node_pool": True,
+        "taints_compatible": True,
+        "other_non_daemonset_workloads": 0,
+        "remaining_pods_fit_existing_nodes": True,
+        "node_monthly_cost": 50.0,
+    }
+    return envelope
+
+
+def test_scylladb_cluster_models_whole_unit_and_protects_manager_cost():
+    envelope = parse_idle_assessment(_scylladb_cluster_envelope())
+    rows = [
+        _row(workload="prod-dc1", cost=20.0, node_pool="scylla-local"),
+        _row(workload="prod-dc1", service="Compute Engine", sku="Local SSD", cost=7.0, node_pool="scylla-local"),
+        _row(
+            workload="scylla-manager",
+            namespace="scylla-manager",
+            service="Kubernetes Engine",
+            sku="N1 Core",
+            cost=5.0,
+            node_pool="scylla-manager",
+        ),
+    ]
+    result = build_idle_cost_result(envelope, rows, 30)
+    cluster = result["cluster"]
+    assert cluster["assessment_unit"] == "cluster"
+    assert cluster["cpu_evidence_metric"] == "reactor_utilization"
+    assert cluster["billing_attribution"]["detail"]["status"] == "available"
+    assert cluster["observed_cost"]["amount"] == 32.0
+    assert cluster["compute_cost"]["monthly_cost"]["amount"] == 20.0
+    assert cluster["protected_costs"]["scylla_manager_compute"]["window_observed"] == {"USD": 5.0}
+    assert cluster["protected_costs"]["window_observed"]["persistent_storage"] == {"USD": 7.0}
+    assert len(cluster["datacenter_assessments"]) == 2
+    assert [item["remediation_scenarios"][0]["monthly_savings"]["amount"] for item in result["workloads"]] == [0.0, 0.0]
+    consolidation = _scenario(cluster, "dedicated_node_pool_consolidation")
+    assert consolidation["monthly_savings"]["amount"] == 50.0
+    single = _scenario(cluster, "single_node_removal")
+    assert single["status"] == "no_savings"
+    assert single["monthly_savings"]["amount"] == 0.0
+
+
+def test_scylladb_local_ssd_suppresses_stop_and_schedule_savings():
+    envelope = parse_idle_assessment(_scylladb_cluster_envelope())
+    result = build_idle_cost_result(envelope, [_row(workload="prod-dc1", cost=20.0)], 30)
+    scenario = _scenario(result["cluster"], "scheduled_shutdown")
+    assert scenario["status"] == "not_applicable"
+    assert scenario["monthly_savings"]["amount"] == 0.0
+    assert "stop and scheduled shutdown are not modeled" in scenario["note"]
+
+
+def test_scylladb_active_cluster_models_no_savings():
+    envelope = _scylladb_cluster_envelope()
+    envelope["data"]["workloads"][0]["classification"] = "active"
+    envelope["metadata"]["cluster_assessment"] = {"classification": "active", "classification_reasons": ["one node busy"]}
+    result = build_idle_cost_result(parse_idle_assessment(envelope), [_row(workload="prod-dc1", cost=20.0)], 30)
+    cluster = result["cluster"]
+    assert cluster["marginal_monthly_savings"]["amount"] == 0.0
+    assert _scenario(cluster, "not_a_cluster_candidate")["status"] == "not_recommended"
