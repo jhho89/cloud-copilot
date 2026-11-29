@@ -1,6 +1,6 @@
 # ScyllaDB DBA foundation
 
-ScyllaDB support in the DBA agent is diagnostic-only. It provides discovery, a strict nodetool allowlist, a versioned CQL template registry, audit-only pod/exec logging, and node-local slow-query analysis. The agent does not enable tracing, change Scylla settings, run repairs or compactions, restart nodes, or alter Kubernetes resources.
+ScyllaDB support in the DBA agent is diagnostic-only. It provides discovery, a strict nodetool allowlist, a versioned CQL template registry, audit-only pod/exec logging, node-local slow-query analysis, and advisory data-model/query-pattern review. The agent does not enable tracing, change Scylla settings, run repairs or compactions, restart nodes, or alter Kubernetes resources.
 
 ## Discovery
 
@@ -70,3 +70,18 @@ Statements are normalized and truncated to 320 characters: literals become `?`, 
 The tool always collects read-only `nodetool proxyhistograms` evidence and reads `nodetool tablehistograms` for up to three top tables by aggregate slow-query duration. This evidence is node-local. Other nodes may coordinate different traffic, so one node is not a cluster-wide latency conclusion.
 
 Use `output_mode="json"` for the stable `cloud-copilot.dba.scylladb.v1` envelope with `tool`, `status`, `generated_at`, `data.report`, and bounded metadata/errors. Errors are secret-redacted. The envelope does not contain CQL, argv, credentials, raw command output, or trace parameters.
+
+## Data-model and query-pattern advice
+
+`recommend_scylladb_data_model(namespace, pod, keyspace, table=None, output_mode="human")` reviews one database node pod. It reads only:
+
+- `system_schema.keyspaces`, `system_schema.tables`, `system_schema.columns`, `system_schema.indexes`, and `system_schema.views`
+- `system.large_partitions`, `system.large_rows`, and `system.large_cells` when those virtual tables are available
+- the existing bounded `system_traces.node_slow_log` source for slow-query correlation
+- the already allowlisted `nodetool tablestats` and `nodetool tablehistograms` forms
+
+It does not read application rows, run `EXPLAIN`-like user CQL, issue `ALTER`, create indexes or materialized views, run repair/compaction, or change Kubernetes state. User-supplied keyspace/table values are validated as single unquoted identifiers before a versioned template is rendered.
+
+The report preserves missing privilege, missing virtual-table, missing tracing, and nodetool evidence as gaps instead of inventing evidence. Recommendations are advisory cards with triggering evidence, suggested change, risk/trade-off, migration/recompaction cost, and `No change was applied.`
+
+Advice may cover partition-key bucketing, query-table denormalization, materialized-view suitability, secondary-index and `ALLOW FILTERING` alternatives, multi-partition `IN` and range scans, paging/limit evidence gaps, LWT frequency, collection and counter growth, TWCS suitability for time-series data, RF/rack assumptions, and tablet-mode verification. For hot partitions, correlate this node-local evidence with separate targeted runs; one node is not a cluster-wide conclusion.
