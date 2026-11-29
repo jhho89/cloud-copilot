@@ -680,3 +680,323 @@ def test_get_scylladb_compaction_report_reports_missing_table(monkeypatch) -> No
 
     assert "ks.missing was not visible" in result
     assert "No changes were made; this analysis is advisory only." in result
+def _run_topology_query(
+    _namespace,
+    _pod,
+    template_id,
+    params=None,
+    container=None,
+    operation="",
+    request_timeout=30,
+):
+    if template_id == "scylladb_local_topology.v1":
+        return [
+            {
+                "cluster_name": "prod",
+                "datacenter": "dc1",
+                "rack": "rack1",
+                "release_version": "2025.1.0",
+                "host_id": "11111111-1111-1111-1111-111111111111",
+                "schema_version": "aaaaaaaa-1111-1111-1111-111111111111",
+                "tokens": ["a", "b"],
+            }
+        ], ""
+    if template_id == "scylladb_peers.v1":
+        return [
+            {
+                "peer": "10.0.0.2",
+                "data_center": "dc2",
+                "rack": "rack1",
+                "release_version": "2025.1.1",
+                "host_id": "22222222-2222-2222-2222-222222222222",
+                "schema_version": "bbbbbbbb-2222-2222-2222-222222222222",
+            }
+        ], ""
+    if template_id == "scylladb_peers_v2.v1":
+        raise RuntimeError("system.peers_v2 is not enabled")
+    if template_id == "scylladb_keyspaces.v1":
+        return [
+            {
+                "keyspace_name": "orders",
+                "replication": {"class": "NetworkTopologyStrategy", "dc1": "1", "dc2": "2"},
+                "durable_writes": True,
+            },
+            {"keyspace_name": "events", "replication": {"class": "SimpleStrategy", "replication_factor": "2"}},
+        ], ""
+    raise AssertionError(template_id)
+
+
+def test_scylla_topology_report_confirms_down_nodes_and_compares_hints(monkeypatch) -> None:
+    primary = _pod(
+        "cluster-dc1-rack1-0",
+        labels={
+            "scylla/cluster": "prod",
+            "scylla/datacenter": "dc1",
+            "scylla/rack": "rack1",
+        },
+    )
+    secondary = _pod(
+        "cluster-dc2-rack1-0",
+        labels={
+            "scylla/cluster": "prod",
+            "scylla/datacenter": "dc2",
+            "scylla/rack": "rack1",
+        },
+    )
+    helm = _pod("scylla-0", namespace="data", labels={"app.kubernetes.io/name": "scylladb"})
+    custom_calls: list[tuple[str, str, str]] = []
+
+    class CustomApi:
+        def list_namespaced_custom_object(self, **kwargs):
+            custom_calls.append((kwargs["namespace"], kwargs["plural"], ""))
+            if kwargs["namespace"] != "scylla":
+                raise RuntimeError("404 not found")
+            return {
+                "items": [
+                    {
+                        "metadata": {"name": "prod", "namespace": "scylla"},
+                        "spec": {
+                            "datacenters": [
+                                {"name": "dc1", "replicas": 1, "racks": [{"name": "rack1", "members": 1}]},
+                                {"name": "dc2", "replicas": 2, "racks": [{"name": "rack1", "members": 2}]},
+                            ]
+                        },
+                    }
+                ]
+            }
+
+    def fake_nodetool(_namespace, pod_name, argv, container=None, timeout_seconds=45):
+        command = argv[1]
+        if command == "status":
+            return (
+                "Datacenter: dc1\n"
+                "UN  10.0.0.1  2.1 MiB  2  33.3%  11111111-1111-1111-1111-111111111111  rack1\n"
+                "Datacenter: dc2\n"
+                "DN  10.0.0.2  ?  2  ?  22222222-2222-2222-2222-222222222222  rack1\n"
+            )
+        if command == "describecluster":
+            return "Cluster Information:\n       Name: prod\nSchema versions:\n       aaaaaaaaaaaa-1111: [11111111]\n       bbbbbbbb-2222: [22222222]"
+        if command == "gossipinfo":
+            stale = int((datetime.now(timezone.utc) - timedelta(minutes=30)).timestamp())
+            return f"/10.0.0.2:7000\n generation:{stale} heartbeat:12"
+        if command == "statusgossip":
+            return "UN  10.0.0.1\nDN  10.0.0.2"
+        if command == "statusbinary":
+            return "Running? 10.0.0.1  Yes\nRunning? 10.0.0.2  No"
+        if command == "netstats":
+            return "Sending file 0 bytes\nHints in transit were estimated at 128 bytes"
+        if command == "describering":
+            return "Tablet 0: owner host_id 11111111\nTablet 1: owner host_id 11111111\nTablet 2: owner host_id 22222222"
+        raise AssertionError(command)
+
+    monkeypatch.setattr(tools, "_load_kubernetes_client", lambda: SimpleNamespace(api_client=object()))
+    monkeypatch.setattr(
+        scylla,
+        "_scylladb_pod_candidates",
+        lambda _v1, namespace, pod, selector: [primary]
+        if pod
+        else [primary, secondary, helm],
+    )
+    monkeypatch.setattr(scylla, "_scylladb_custom_objects", lambda _v1: CustomApi())
+    monkeypatch.setattr(scylla, "_run_cql_template", _run_topology_query)
+    monkeypatch.setattr(scylla, "_run_nodetool", fake_nodetool)
+
+    result = scylla.get_scylladb_topology_report(namespace="scylla", pod="cluster-dc1-rack1-0")
+
+    assert "cluster-dc1-rack1-0" in result
+    assert "cluster-dc2-rack1-0" in result
+    assert "data/scylla-0" not in result
+    assert "DC=dc1; rack=rack1; nodes=1" in result
+    assert "DC=dc2; rack=rack1; nodes=1" in result
+    assert "status=down" in result
+    assert "second-node-confirmed down: 22222222-2222-2222-2222-222222222222" in result
+    assert "Second node checked: scylla/cluster-dc2-rack1-0" in result
+    assert "2 schema_version(s); disagreement suspected" in result
+    assert "skew=yes" in result
+    assert "Gossip staleness older than 900s: 1 endpoint(s)." in result
+    assert "dc1=1, dc2=2" in result
+    assert "Desired member total 3 differs from parsed runtime node count 2." in result
+    assert "Replication/rack comparison: no RF-vs-rack mismatch" not in result
+    assert "DC=dc1 RF=1 is less than observed rack_count=1" not in result
+    assert "runtime racks by DC=dc1:1, dc2:1." in result
+    assert "keyspace=orders; replication={'class': 'NetworkTopologyStrategy', 'dc1': '1', 'dc2': '2'}." in result
+    assert "Hints in transit" not in result
+    assert "hints_in_transit_bytes=128" in result
+    assert "Tablet placement from nodetool describering orders" in result
+    assert "All findings are advisory" in result
+    assert "No topology, data, configuration, or Kubernetes state was changed" in result
+    assert ("scylla", "scyllaclusters", "") in custom_calls
+    assert all("system.peers_v2 unavailable" in result for _ in [0])
+
+
+def test_scylla_topology_report_reports_missing_second_node_and_helm_hints(monkeypatch) -> None:
+    pod = _pod("scylla-0", labels={"app.kubernetes.io/name": "scylladb"})
+    monkeypatch.setattr(tools, "_load_kubernetes_client", lambda: object())
+    monkeypatch.setattr(scylla, "_scylladb_pod_candidates", lambda *_args, **_kwargs: [pod])
+
+    def fail_query(_namespace, _pod_name, template_id, params=None, container=None, operation="", request_timeout=30):
+        raise RuntimeError(f"{template_id} missing")
+
+    def fail_nodetool(*_args, **_kwargs):
+        return ""
+
+    monkeypatch.setattr(scylla, "_run_cql_template", fail_query)
+    monkeypatch.setattr(scylla, "_run_nodetool", fail_nodetool)
+
+    result = scylla.get_scylladb_topology_report(namespace="data", pod="scylla-0")
+
+    assert "No second database node was available" in result
+    assert "Operator CRD desired topology: unavailable" in result
+    assert "No node rows were parsed" in result
+    assert "no down-node claim is asserted" in result
+    assert "system.local topology metadata unavailable" in result
+
+
+def test_scylla_workload_report_groups_clients_and_request_mix(monkeypatch) -> None:
+    pod = _pod("scylla-0")
+
+    def fake_query(_namespace, _pod_name, template_id, params=None, container=None, operation="", request_timeout=30):
+        if template_id == "scylladb_clients.v1":
+            return [
+                {
+                    "client_type": "native",
+                    "connection_stage": "CONNECTED",
+                    "driver_name": "cassandra-driver",
+                    "driver_version": "1.0.0",
+                    "protocol_version": "5",
+                    "shard_id": "0",
+                    "ssl_enabled": "false",
+                    "username": "copilot_app",
+                },
+                {
+                    "client_type": "native",
+                    "connection_stage": "CONNECTED",
+                    "driver_name": "cassandra-driver",
+                    "driver_version": "1.0.0",
+                    "protocol_version": "5",
+                    "shard_id": None,
+                    "ssl_enabled": "false",
+                    "username": "copilot_app",
+                },
+                {
+                    "client_type": "alternator",
+                    "connection_stage": "CONNECTED",
+                    "driver_name": "dynamodb-client",
+                    "driver_version": "2.0.0",
+                    "protocol_version": "unknown",
+                    "shard_id": "3",
+                    "ssl_enabled": "true",
+                    "username": "alternator_app",
+                },
+            ], ""
+        if template_id == "scylladb_workload_metrics.v1":
+            return [
+                {"metric_name": "timeouts", "metric_type": "counter", "metric_value": "7"},
+                {"metric_name": "unavailables", "metric_type": "counter", "metric_value": "2"},
+            ], ""
+        if template_id == "scylladb_node_slow_log.v1":
+            return [
+                {
+                    "command": "BEGIN BATCH INSERT users (id) VALUES (1) IF NOT EXISTS",
+                    "started_at": (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat(),
+                },
+                {
+                    "command": "SELECT name FROM users WHERE id > 10",
+                    "started_at": (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(),
+                },
+                {"command": "", "started_at": (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat()},
+            ], ""
+        raise AssertionError(template_id)
+
+    def fake_nodetool(_namespace, _pod_name, argv, container=None, timeout_seconds=45):
+        command = argv[1]
+        if command == "info":
+            return "Exception count : 3\nPending tasks : 12\nBlocked memory current : 64"
+        if command == "proxyhistograms":
+            return "Percentile  Latency\n50%  1ms\n99%  20ms"
+        if command == "compactionstats":
+            return "Pending compactions : 4\nActive compactions : 1"
+        if command == "netstats":
+            return "Hints in transit were estimated at 256 bytes"
+        raise AssertionError(command)
+
+    monkeypatch.setattr(tools, "_load_kubernetes_client", lambda: object())
+    monkeypatch.setattr(scylla, "_scylladb_pod_candidates", lambda *_args, **_kwargs: [pod])
+    monkeypatch.setattr(scylla, "_run_cql_template", fake_query)
+    monkeypatch.setattr(scylla, "_run_nodetool", fake_nodetool)
+
+    result = scylla.get_scylladb_workload_report(namespace="scylla", pod="scylla-0", minutes=60)
+
+    assert "driver=cassandra-driver; version=1.0.0" in result
+    assert "missing_shard_rows=1" in result
+    assert "type=alternator" in result
+    assert "user=" in result
+    assert "TLS=true" in result
+    assert "timeouts=7" in result
+    assert "unavailables=2" in result
+    assert "Request mix in bounded slow-log sample" in result
+    assert "'lwt': 1" in result
+    assert "'range_scan': 1" in result
+    assert "'batch': 1" in result
+    assert "Exception count=3" in result
+    assert "Pending tasks=12" in result
+    assert "Pending compactions=4" in result
+    assert "hints_in_transit_bytes=256" in result
+    assert "Review LWT frequency" in result
+    assert "Review batch use" in result
+    assert "review range-scan shape" in result.lower()
+    assert "10.0.0.1" not in result
+    assert "copilot_app" not in result
+    assert "alternator_app" not in result
+    assert "password" not in result.lower()
+    assert "No client, scheduling, retry, configuration, data, or Kubernetes state was changed" in result
+
+
+def test_scylla_workload_report_treats_missing_sources_as_prerequisites(monkeypatch) -> None:
+    pod = _pod("scylla-0")
+
+    def fail_query(_namespace, _pod_name, template_id, params=None, container=None, operation="", request_timeout=30):
+        raise RuntimeError(f"{template_id} unavailable")
+
+    def fail_nodetool(*_args, **_kwargs):
+        return ""
+
+    monkeypatch.setattr(tools, "_load_kubernetes_client", lambda: object())
+    monkeypatch.setattr(scylla, "_scylladb_pod_candidates", lambda *_args, **_kwargs: [pod])
+    monkeypatch.setattr(scylla, "_run_cql_template", fail_query)
+    monkeypatch.setattr(scylla, "_run_nodetool", fail_nodetool)
+
+    result = scylla.get_scylladb_workload_report(namespace="scylla", pod="scylla-0")
+
+    assert "system.clients unavailable" in result
+    assert "selected system.metrics unavailable" in result
+    assert "system_traces.node_slow_log unavailable" in result
+    assert "No readable client rows" in result
+    assert "request-mix and error inference is not available" in result
+    assert "No workload recommendation" in result
+    assert "advisory" in result.lower()
+
+
+def test_scylla_workload_json_error_is_redacted(monkeypatch) -> None:
+    monkeypatch.setattr(tools, "_load_kubernetes_client", lambda: object())
+    monkeypatch.setattr(
+        scylla,
+        "_scylladb_pod_candidates",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("password=secret")),
+    )
+
+    result = scylla.get_scylladb_workload_report(output_mode="json")
+    payload = json.loads(result)
+
+    assert payload["tool"] == "get_scylladb_workload_report"
+    assert payload["status"] == "error"
+    assert "password=secret" not in payload["errors"][0]
+    assert "password=<redacted>" in payload["errors"][0]
+
+
+def test_scylla_report_templates_do_not_expose_client_identity() -> None:
+    clients = scylla.render_scylladb_cql_template("scylladb_clients.v1").lower()
+    assert "address" not in clients
+    assert "username" in clients
+    assert "hostname" not in clients
+    assert "shard_id" in clients
