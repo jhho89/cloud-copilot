@@ -105,6 +105,7 @@ class FakeCoreApi:
         self.pods = pods
         self.namespace = namespace
         self.namespace_labels = {"environment": "staging"} if namespace_labels is None else namespace_labels
+        self.claims: list[SimpleNamespace] | None = None
 
     def list_namespaced_pod(self, namespace: str):
         assert namespace == self.namespace
@@ -117,6 +118,8 @@ class FakeCoreApi:
         return SimpleNamespace(metadata=SimpleNamespace(labels=self.namespace_labels))
 
     def list_persistent_volume_claim_for_all_namespaces(self):
+        if self.claims is not None:
+            return SimpleNamespace(items=self.claims)
         claims = []
         for pod in self.pods:
             for volume in getattr(pod.spec, "volumes", None) or []:
@@ -1054,3 +1057,312 @@ def test_clickhouse_backup_and_storage_approval_evidence(monkeypatch) -> None:
     assert cluster_backup["system_backups"]["rows"][0]["name"] == "daily"
     assert approval_risks["object_storage_disks"][0]["name"] == "s3"
     assert approval_risks["cross_cluster_consumers"][0]["host_name"] == "remote-a"
+
+
+def _scylla_node(
+    name: str,
+    *,
+    datacenter: str = "dc1",
+    cluster: str = "prod",
+    with_pvc: bool = False,
+) -> SimpleNamespace:
+    labels = {
+        "app.kubernetes.io/name": "scylla",
+        "app.kubernetes.io/instance": cluster,
+        "scylla/cluster": cluster,
+        "scylla/datacenter": datacenter,
+        "scylla/rack": "rack1",
+        "environment": "staging",
+        "team": "platform-data",
+    }
+    return SimpleNamespace(
+        metadata=SimpleNamespace(
+            name=name,
+            namespace="scylla",
+            labels=labels,
+            annotations={"cloud-copilot.ai/cost-review": "eligible"},
+            owner_references=[SimpleNamespace(kind="StatefulSet", name=f"{cluster}-{datacenter}", controller=True)],
+        ),
+        spec=SimpleNamespace(
+            node_name=f"gke-{name}",
+            containers=[SimpleNamespace(name="scylla", image="scylladb/scylla:2025.1")],
+            volumes=[
+                SimpleNamespace(name="data", persistent_volume_claim=SimpleNamespace(claim_name=f"{name}-data"))
+            ]
+            if with_pvc
+            else [],
+        ),
+        status=SimpleNamespace(phase="Running"),
+    )
+
+
+def _scylla_manager_pod() -> SimpleNamespace:
+    return SimpleNamespace(
+        metadata=SimpleNamespace(
+            name="scylla-manager-0",
+            namespace="scylla-manager",
+            labels={"app.kubernetes.io/name": "scylla-manager"},
+            annotations={},
+            owner_references=[SimpleNamespace(kind="StatefulSet", name="scylla-manager", controller=True)],
+        ),
+        spec=SimpleNamespace(
+            node_name="gke-manager",
+            containers=[SimpleNamespace(name="scylla-manager", image="scylladb/scylla-manager:3.5")],
+            volumes=[],
+        ),
+        status=SimpleNamespace(phase="Running"),
+    )
+
+
+def _scylla_series(
+    pod_names: list[str],
+    *,
+    busy: set[str] | None = None,
+    background: set[str] | None = None,
+) -> dict[str, list[SimpleNamespace]]:
+    busy = busy or set()
+    background = background or set()
+    metrics = {
+        "scylla_storage_proxy_coordinator_reads_local_node": "counter",
+        "scylla_storage_proxy_coordinator_writes_local_node": "counter",
+        "scylla_reactor_utilization": "gauge",
+        "scylla_transport_current_connections": "gauge",
+        "scylla_compaction_manager_pending_compactions": "gauge",
+        "scylla_compaction_manager_compactions": "gauge",
+        "scylla_repair_running_node_level": "gauge",
+        "scylla_stream_manager_active_streams": "gauge",
+        "scylla_hints_manager_pending": "gauge",
+        "scylla_alternator_put_item_requests": "counter",
+    }
+    series: dict[str, list[SimpleNamespace]] = {}
+    for metric_name, kind in metrics.items():
+        samples = []
+        for pod_name in pod_names:
+            points = []
+            active = pod_name in busy
+            background_active = pod_name in background
+            for day in (1, 2):
+                for hour in range(4):
+                    if kind == "counter":
+                        points.extend(
+                            [
+                                _point(_timestamp(day, hour), 0.0),
+                                _point(_timestamp(day, hour, 30), 3600.0 if active else 0.0),
+                            ]
+                        )
+                    elif metric_name == "scylla_reactor_utilization":
+                        points.append(_point(_timestamp(day, hour), 0.80 if active else 0.01))
+                    elif metric_name in {"scylla_repair_running_node_level", "scylla_stream_manager_active_streams", "scylla_hints_manager_pending"}:
+                        points.append(_point(_timestamp(day, hour), 1.0 if background_active else 0.0))
+                    elif metric_name == "scylla_compaction_manager_pending_compactions":
+                        points.append(_point(_timestamp(day, hour), 21.0 if background_active else 0.0))
+                    elif metric_name == "scylla_transport_current_connections":
+                        points.append(_point(_timestamp(day, hour), 2.0))
+                    else:
+                        points.extend(
+                            [
+                                _point(_timestamp(day, hour), 0.0),
+                                _point(_timestamp(day, hour, 30), 0.0),
+                            ]
+                        )
+            samples.append(_series("scylla", pod_name, container="scylla", points=points))
+        series[f"prometheus.googleapis.com/{metric_name}/{kind}"] = samples
+    return series
+
+
+def _run_scylla_assessment(
+    monkeypatch,
+    pods: list[SimpleNamespace],
+    series: dict[str, list[SimpleNamespace]],
+    *,
+    backup: SimpleNamespace | None = None,
+    claims: list[SimpleNamespace] | None = None,
+) -> tuple[str, dict]:
+    core = FakeCoreApi(pods, namespace="scylla")
+    monitoring = FakeMonitoringApi(
+        {**series, **_gke_series_for_pods([pod.metadata.name for pod in pods if pod.metadata.name != "scylla-manager-0"])}
+    )
+    if claims is not None:
+        core.claims = claims
+    monkeypatch.setattr(idle_metrics, "_load_kubernetes_client", lambda: core)
+    monkeypatch.setattr(idle_metrics, "load_cloud_monitoring_client", lambda: monitoring)
+    monkeypatch.setattr(idle_metrics.client, "BatchV1Api", lambda: FakeBatchApi([] if backup is None else [backup]))
+    raw = idle_metrics.collect_database_idle_assessment(
+        "scylladb", namespace="scylla", days=2, project_id="example-project", output_mode="json"
+    )
+    return raw, json.loads(raw)
+
+
+def test_scylladb_profile_resolves_native_and_gmp_aliases() -> None:
+    profile = idle_metrics.DATABASE_PROFILES["scylladb"]
+    assert profile.kinds == idle_metrics.SCYLLA_IDLE_METRIC_KINDS
+    assert "scylla_storage_proxy_coordinator_reads_local_node" in profile.aliases["read_requests_total"]
+    assert "scylla_storage_proxy_coordinator_write_requests" in profile.aliases["write_requests_total"]
+    assert "scylla_transport_batch_requests" in profile.aliases["cql_batch_requests_total"]
+    assert "scylla_alternator_put_item_requests" in profile.aliases["alternator_requests_total"]
+    assert profile.kinds["reactor_utilization"] == "gauge"
+    assert profile.kinds["pending_compactions"] == "gauge"
+
+
+def test_scylladb_requires_every_cluster_member_and_uses_reactor_cpu(monkeypatch) -> None:
+    pods = [_scylla_node("scylla-0"), _scylla_node("scylla-1", datacenter="dc2")]
+    backup = SimpleNamespace(
+        metadata=SimpleNamespace(name="scylla-manager-backup", namespace="scylla", labels={}),
+        spec=SimpleNamespace(schedule="0 2 * * *"),
+        status=SimpleNamespace(last_schedule_time=END_TIME - timedelta(hours=2)),
+    )
+    raw, payload = _run_scylla_assessment(monkeypatch, pods, _scylla_series(["scylla-0", "scylla-1"]), backup=backup)
+    workload = payload["data"]["workloads"][0]
+    assert workload["db_type"] == "scylladb"
+    assert workload["metrics"]["p95_work_per_second"] == 0
+    assert workload["metrics"]["p95_cpu_fraction"] == 0.01
+    assert workload["scylla"]["p95_reactor_utilization"] == 0.01
+    assert workload["metrics"]["p95_cpu_fraction"] != workload["kubernetes_metrics"]["p95_memory_fraction"]
+    assert payload["metadata"]["assessment_unit"] == "cluster"
+    assert payload["metadata"]["cluster_id"] == "scylla:prod"
+    assert [item["pod"] for item in payload["metadata"]["cluster_members"]] == ["scylla-0", "scylla-1"]
+    assert payload["metadata"]["cluster_assessment"]["classification"] == "candidate"
+    assert len(payload["metadata"]["datacenter_assessments"]) == 2
+    assert payload["metadata"]["cpu_evidence_metric"] == "reactor_utilization"
+    assert db_cost_tools.parse_idle_assessment(raw)["metadata"]["assessment_unit"] == "cluster"
+
+
+def test_scylladb_container_cpu_does_not_override_reactor_evidence(monkeypatch) -> None:
+    pods = [_scylla_node("scylla-0"), _scylla_node("scylla-1")]
+    series = _scylla_series(["scylla-0", "scylla-1"])
+    cpu = "kubernetes.io/container/cpu/request_utilization"
+    series[cpu] = [
+        SimpleNamespace(
+            metric=SimpleNamespace(labels={"namespace_name": "scylla", "pod_name": "scylla-0", "container_name": "scylla"}),
+            resource=SimpleNamespace(labels={}),
+            points=[_point(_timestamp(day, hour), 0.80) for day in (1, 2) for hour in range(4)],
+        )
+    ]
+    backup = SimpleNamespace(
+        metadata=SimpleNamespace(name="scylla-manager-backup", namespace="scylla", labels={}),
+        spec=SimpleNamespace(schedule="0 2 * * *"),
+        status=SimpleNamespace(last_schedule_time=END_TIME - timedelta(hours=2)),
+    )
+    raw, payload = _run_scylla_assessment(monkeypatch, pods, series, backup=backup)
+    assert payload["data"]["workloads"][0]["classification"] == "candidate"
+    assert payload["data"]["workloads"][0]["scylla"]["p95_reactor_utilization"] == 0.01
+    assert db_cost_tools.parse_idle_assessment(raw)["data"]["workloads"][0]["metrics"]["p95_cpu_fraction"] == 0.01
+
+
+def test_scylladb_busy_node_makes_cluster_active(monkeypatch) -> None:
+    pods = [_scylla_node("scylla-0"), _scylla_node("scylla-1")]
+    backup = SimpleNamespace(
+        metadata=SimpleNamespace(name="scylla-manager-backup", namespace="scylla", labels={}),
+        spec=SimpleNamespace(schedule="0 2 * * *"),
+        status=SimpleNamespace(last_schedule_time=END_TIME - timedelta(hours=2)),
+    )
+    _, payload = _run_scylla_assessment(
+        monkeypatch,
+        pods,
+        _scylla_series(["scylla-0", "scylla-1"], busy={"scylla-1"}),
+        backup=backup,
+    )
+    assert payload["metadata"]["cluster_assessment"]["classification"] == "active"
+    assert [item["classification"] for item in payload["metadata"]["cluster_assessment"]["member_classifications"]] == ["candidate", "active"]
+
+
+def test_scylladb_single_node_is_only_a_right_sizing_note(monkeypatch) -> None:
+    pod = _scylla_node("scylla-0")
+    backup = SimpleNamespace(
+        metadata=SimpleNamespace(name="scylla-manager-backup", namespace="scylla", labels={}),
+        spec=SimpleNamespace(schedule="0 2 * * *"),
+        status=SimpleNamespace(last_schedule_time=END_TIME - timedelta(hours=2)),
+    )
+    _, payload = _run_scylla_assessment(monkeypatch, [pod], _scylla_series(["scylla-0"]), backup=backup)
+    assert payload["metadata"]["cluster_assessment"]["classification"] == "blocked"
+    assert any("single-node" in reason for reason in payload["metadata"]["cluster_assessment"]["classification_reasons"])
+
+
+def test_scylladb_system_keyspace_work_is_excluded(monkeypatch) -> None:
+    pods = [_scylla_node("scylla-0"), _scylla_node("scylla-1")]
+    series = _scylla_series(["scylla-0", "scylla-1"])
+    read_type = "prometheus.googleapis.com/scylla_storage_proxy_coordinator_reads_local_node/counter"
+    system_samples = _series("scylla", "scylla-0", container="scylla", points=[])
+    system_samples.metric.labels["keyspace"] = "system"
+    system_samples.points = [
+        _point(_timestamp(day, hour), 7200.0 * hour)
+        for day in (1, 2)
+        for hour in range(4)
+    ]
+    series[read_type].append(system_samples)
+    backup = SimpleNamespace(
+        metadata=SimpleNamespace(name="scylla-manager-backup", namespace="scylla", labels={}),
+        spec=SimpleNamespace(schedule="0 2 * * *"),
+        status=SimpleNamespace(last_schedule_time=END_TIME - timedelta(hours=2)),
+    )
+    _, payload = _run_scylla_assessment(monkeypatch, pods, series, backup=backup)
+    assert payload["data"]["workloads"][0]["metrics"]["p95_work_per_second"] == 0
+
+
+def test_scylladb_exporter_baseline_is_explicit() -> None:
+    start = _timestamp(1, 0)
+    end = _timestamp(1, 4)
+    metrics = {
+        "read_requests_total": {
+            "samples": [idle_metrics.MetricSample(_timestamp(1, 0), 0), idle_metrics.MetricSample(_timestamp(1, 1), 7200)]
+        }
+    }
+    no_baseline = idle_metrics._scylladb_work_evidence(metrics, start, end, 0.0)
+    with_baseline = idle_metrics._scylladb_work_evidence(metrics, start, end, 2.0)
+    assert no_baseline["p95"] == 2.0
+    assert with_baseline["p95"] == 0.0
+
+
+def test_scylladb_background_work_blocks_candidate(monkeypatch) -> None:
+    pods = [_scylla_node("scylla-0"), _scylla_node("scylla-1")]
+    backup = SimpleNamespace(
+        metadata=SimpleNamespace(name="scylla-manager-backup", namespace="scylla", labels={}),
+        spec=SimpleNamespace(schedule="0 2 * * *"),
+        status=SimpleNamespace(last_schedule_time=END_TIME - timedelta(hours=2)),
+    )
+    _, payload = _run_scylla_assessment(
+        monkeypatch,
+        pods,
+        _scylla_series(["scylla-0", "scylla-1"], background={"scylla-1"}),
+        backup=backup,
+    )
+    workload = payload["data"]["workloads"][1]
+    assert workload["classification"] == "blocked"
+    assert "scylladb_background_work:repair_running" in workload["risks"]
+    assert "scylladb_background_work:active_streams" in workload["risks"]
+    assert "scylladb_background_work:pending_hints" in workload["risks"]
+    assert payload["metadata"]["cluster_assessment"]["classification"] == "blocked"
+
+
+def test_scylladb_manager_and_local_storage_evidence(monkeypatch) -> None:
+    pods = [_scylla_node("scylla-0", with_pvc=True), _scylla_node("scylla-1", datacenter="dc2"), _scylla_manager_pod()]
+    backup = SimpleNamespace(
+        metadata=SimpleNamespace(name="scylla-manager-backup", namespace="scylla", labels={}),
+        spec=SimpleNamespace(schedule="0 2 * * *"),
+        status=SimpleNamespace(last_schedule_time=END_TIME - timedelta(hours=2)),
+    )
+    claims = [
+        SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="scylla-0-data",
+                namespace="scylla",
+                annotations={"volume.kubernetes.io/selected-node": "gke-scylla-0"},
+            ),
+            spec=SimpleNamespace(storage_class_name="local-ssd", resources={"requests": {"storage": "1Ti"}}),
+        )
+    ]
+    _, payload = _run_scylla_assessment(
+        monkeypatch,
+        pods,
+        _scylla_series(["scylla-0", "scylla-1"]),
+        backup=backup,
+        claims=claims,
+    )
+    assert [item["pod"] for item in payload["metadata"]["protected_members"]] == ["scylla-manager-0"]
+    assert payload["metadata"]["protected_members"][0]["role"] == "protected_scylla_manager"
+    assert payload["data"]["workloads"][0]["storage_kind"] == "local_ssd"
+    approval = payload["metadata"]["approval_risks"]
+    assert approval["local_ssd_nodes"][0]["pod"] == "scylla-0"
+    assert approval["cdc"]["status"] == "unavailable"
+    assert approval["materialized_views"]["status"] == "unavailable"
+    assert approval["cross_datacenter_consumers"]["status"] == "topology_evidence"

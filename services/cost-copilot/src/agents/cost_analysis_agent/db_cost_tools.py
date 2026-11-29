@@ -177,6 +177,8 @@ def _cost_bucket(service: Any, sku: Any) -> str:
     text = f"{service} {sku}".lower()
     if any(term in text for term in ("snapshot", "backup")):
         return "backups_snapshots"
+    if "local ssd" in text:
+        return "persistent_storage"
     if any(term in text for term in ("persistent", "disk", "storage")):
         return "persistent_storage"
     if "load balancing" in text or "forwarding rule" in text:
@@ -194,6 +196,21 @@ def _single_currency_total(rows: list[dict[str, Any]], field: str = "total_cost"
         return None
     total = sum(_amount(row.get(field)) or 0.0 for row in rows)
     return {"currency": next(iter(currencies)), "amount": round(total, 6)}
+
+
+def _scylladb_has_local_ssd(envelope: dict[str, Any]) -> bool:
+    return any(workload.get("storage_kind") == "local_ssd" for workload in envelope["data"]["workloads"])
+
+
+def _local_ssd_schedule_scenario() -> dict[str, Any]:
+    return {
+        "name": "scheduled_shutdown",
+        "status": "not_applicable",
+        "monthly_savings": {"currency": "", "amount": 0.0},
+        "missing_evidence": [],
+        "applicable_operations": [],
+        "note": "Local-SSD data is lost when a ScyllaDB node stops; stop and scheduled shutdown are not modeled.",
+    }
 
 
 def _add_amount(target: dict[str, float], currency: str | None, value: Any) -> None:
@@ -685,6 +702,16 @@ def _single_replica_scenario() -> dict[str, Any]:
     }
 
 
+def _single_node_removal_scenario() -> dict[str, Any]:
+    return {
+        "name": "single_node_removal",
+        "status": "no_savings",
+        "monthly_savings": {"currency": "", "amount": 0.0},
+        "missing_evidence": [],
+        "note": "ScyllaDB node-count changes require owner approval and are never modeled as removal savings.",
+    }
+
+
 def _decommission_scenario(
     compute: dict[str, Any], workload: dict[str, Any], distribution: Any, node_scenario: dict[str, Any] | None
 ) -> dict[str, Any]:
@@ -807,7 +834,12 @@ def _cluster_attribution(rows: list[dict[str, Any]], days: int) -> dict[str, Any
 
 
 def _cluster_protected_costs(
-    rows: list[dict[str, Any]], protected_rows: list[dict[str, Any]], days: int
+    rows: list[dict[str, Any]],
+    protected_rows: list[dict[str, Any]],
+    days: int,
+    protected_members: list[dict[str, Any]] | None = None,
+    project_id: str = "",
+    metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     protected = _protected_costs(rows, days)
     keeper_compute_rows = [row for row in protected_rows if _cost_bucket(row.get("service"), row.get("sku")) == "compute"]
@@ -819,6 +851,21 @@ def _cluster_protected_costs(
         "window_observed": shaped,
         "monthly_projection": {currency: _monthly(total, days) for currency, total in totals.items()},
     }
+    manager_members = [
+        member
+        for member in (protected_members or [])
+        if isinstance(member, dict) and member.get("role") == "protected_scylla_manager"
+    ]
+    if manager_members:
+        manager_rows = _cluster_member_rows(rows, manager_members, project_id, metadata or {})
+        manager_totals: dict[str, float] = {}
+        for row in manager_rows:
+            if _cost_bucket(row.get("service"), row.get("sku")) == "compute":
+                _add_amount(manager_totals, row.get("currency"), row.get("total_cost"))
+        protected["scylla_manager_compute"] = {
+            "window_observed": {currency: round(total, 6) for currency, total in sorted(manager_totals.items())},
+            "monthly_projection": {currency: _monthly(total, days) for currency, total in manager_totals.items()},
+        }
     return protected
 
 
@@ -834,7 +881,7 @@ def _model_cluster(
     all_rows = _deduplicate_rows([*server_rows, *protected_rows])
     attribution = _cluster_attribution(all_rows, days)
     compute = _compute_cost(server_rows, days)
-    protected = _cluster_protected_costs(all_rows, protected_rows, days)
+    protected = _cluster_protected_costs(all_rows, protected_rows, days, protected_members, project_id, metadata)
 
     cluster_assessment = metadata.get("cluster_assessment", {})
     classification = cluster_assessment.get("classification") if isinstance(cluster_assessment, dict) else None
@@ -879,9 +926,17 @@ def _model_cluster(
                     "missing_evidence": ["kubernetes.distribution (Autopilot or Standard)"],
                 }
             )
-        scenarios.append(_schedule_scenario(compute, pseudo_workload, metadata, days))
+        scenarios.append(
+            _local_ssd_schedule_scenario()
+            if _scylladb_has_local_ssd(envelope)
+            else _schedule_scenario(compute, pseudo_workload, metadata, days)
+        )
         scenarios.append(_whole_cluster_decommission(compute, pseudo_workload, metadata, node_scenario))
-    scenarios.append(_single_replica_scenario())
+    scenarios.append(
+        _single_node_removal_scenario()
+        if workloads and workloads[0].get("db_type") == "scylladb"
+        else _single_replica_scenario()
+    )
 
     missing_evidence = _merge_missing_evidence(scenarios)
     if attribution["status"] == "unavailable":
@@ -896,6 +951,16 @@ def _model_cluster(
         "classification_reasons": reasons,
         "cluster_members": metadata.get("cluster_members", []),
         "protected_members": protected_members,
+        **(
+            {
+                "datacenter": metadata.get("datacenter", ""),
+                "datacenter_assessments": metadata.get("datacenter_assessments", []),
+                "cpu_evidence_metric": metadata.get("cpu_evidence_metric", ""),
+                "approval_risks": metadata.get("approval_risks", {}),
+            }
+            if workloads and workloads[0].get("db_type") == "scylladb"
+            else {}
+        ),
         "billing_attribution": {
             "status": attribution["status"],
             "system_labels": list(_ATTRIBUTION_KEYS),
