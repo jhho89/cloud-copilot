@@ -4,10 +4,13 @@ import json
 import hashlib
 import os
 import re
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Optional
+
+from .idle_metrics import MetricSample, read_monitoring_series, resolve_metrics_project_id
 
 
 SCYLLADB_STRUCTURED_SCHEMA_VERSION = "cloud-copilot.dba.scylladb.v1"
@@ -25,6 +28,9 @@ _SCYLLA_PARTITION_ROW_LIMIT = 50
 _SCYLLA_HASH_KEY_LIMIT = 16
 _SCYLLA_WORKLOAD_POD_LIMIT = 3
 _SCYLLA_GOSSIP_STALE_SECONDS = 900
+_SCYLLA_METRICS_HOURS_MAX = 168
+_SCYLLA_SNAPSHOT_INTERVAL_MAX_MINUTES = 60
+_SCYLLA_PROMETHEUS_PORT = 9180
 _SCYLLA_REMEDIATION_CATEGORIES = (
     "data_model",
     "query_pattern",
@@ -50,6 +56,91 @@ _SCYLLA_OPEN_AUTH = {"AllowAllAuthenticator", "org.apache.cassandra.auth.AllowAl
 _SCYLLA_OPEN_AUTHORIZER = {
     "AllowAllAuthorizer",
     "org.apache.cassandra.auth.AllowAllAuthorizer",
+}
+
+SCYLLADB_METRIC_ALIASES: dict[str, tuple[str, ...]] = {
+    "read_requests_total": (
+        "scylla_storage_proxy_coordinator_reads_local_node",
+        "scylla_storage_proxy_coordinator_read_requests",
+    ),
+    "write_requests_total": (
+        "scylla_storage_proxy_coordinator_writes_local_node",
+        "scylla_storage_proxy_coordinator_write_requests",
+    ),
+    "cql_query_requests_total": ("scylla_transport_query_requests",),
+    "cql_execute_requests_total": ("scylla_transport_execute_requests",),
+    "cql_batch_requests_total": ("scylla_transport_batch_requests",),
+    "read_latency_summary": (
+        "scylla_coordinator_read_latency_summary",
+        "scylla_storage_proxy_coordinator_read_latency_summary",
+    ),
+    "write_latency_summary": (
+        "scylla_coordinator_write_latency_summary",
+        "scylla_storage_proxy_coordinator_write_latency_summary",
+    ),
+    "read_timeouts_total": ("scylla_storage_proxy_coordinator_read_timeouts",),
+    "write_timeouts_total": ("scylla_storage_proxy_coordinator_write_timeouts",),
+    "range_timeouts_total": ("scylla_storage_proxy_coordinator_range_timeouts",),
+    "read_unavailable_total": ("scylla_storage_proxy_coordinator_read_unavailable",),
+    "write_unavailable_total": ("scylla_storage_proxy_coordinator_write_unavailable",),
+    "requests_shed_total": ("scylla_transport_requests_shed",),
+    "database_reads_shed_total": ("scylla_database_reads_shed_due_to_overload",),
+    "reactor_utilization": ("scylla_reactor_utilization",),
+    "cache_hits_total": (
+        "scylla_cache_row_hits",
+        "scylla_cache_partition_hits",
+    ),
+    "cache_misses_total": (
+        "scylla_cache_row_misses",
+        "scylla_cache_partition_misses",
+    ),
+    "cache_hit_rate": ("scylla_column_family_cache_hit_rate",),
+    "pending_compactions": (
+        "scylla_compaction_manager_pending_compactions",
+    ),
+    "running_compactions": ("scylla_compaction_manager_compactions",),
+    "hints_written_total": (
+        "scylla_hints_manager_written",
+    ),
+    "hints_sent_total": (
+        "scylla_hints_manager_sent_total",
+        "scylla_hints_manager_sent",
+    ),
+    "disk_free_bytes": (
+        "node_filesystem_free_bytes",
+        "node_filesystem_avail_bytes",
+    ),
+    "connections": (
+        "scylla_transport_current_connections",
+        "scylla_transport_cql_connections",
+        "scylla_total_connection",
+    ),
+}
+SCYLLADB_METRIC_KINDS: dict[str, str] = {
+    "read_requests_total": "counter",
+    "write_requests_total": "counter",
+    "cql_query_requests_total": "counter",
+    "cql_execute_requests_total": "counter",
+    "cql_batch_requests_total": "counter",
+    "read_latency_summary": "gauge",
+    "write_latency_summary": "gauge",
+    "read_timeouts_total": "counter",
+    "write_timeouts_total": "counter",
+    "range_timeouts_total": "counter",
+    "read_unavailable_total": "counter",
+    "write_unavailable_total": "counter",
+    "requests_shed_total": "counter",
+    "database_reads_shed_total": "counter",
+    "reactor_utilization": "gauge",
+    "cache_hits_total": "counter",
+    "cache_misses_total": "counter",
+    "cache_hit_rate": "gauge",
+    "pending_compactions": "gauge",
+    "running_compactions": "gauge",
+    "hints_written_total": "counter",
+    "hints_sent_total": "counter",
+    "disk_free_bytes": "gauge",
+    "connections": "gauge",
 }
 
 
@@ -5454,5 +5545,597 @@ def get_scylladb_remediation_recommendations(
             "selected_pod": label,
             "recommendations": len(cards),
             "evidence_gaps": len(errors),
+        },
+    )
+
+
+def _scylladb_metrics_endpoint_evidence(pod: Any) -> list[dict[str, str]]:
+    """Return bounded Kubernetes evidence for an already-configured Scylla metric source."""
+    metadata = getattr(pod, "metadata", None)
+    annotations = dict(getattr(metadata, "annotations", None) or {})
+    scrape = str(annotations.get("prometheus.io/scrape", "")).lower() in {"true", "1", "yes"}
+    port = str(annotations.get("prometheus.io/port") or "").strip()
+    path = str(annotations.get("prometheus.io/path") or "/metrics").strip() or "/metrics"
+    evidence: list[dict[str, str]] = []
+    if scrape or port == str(_SCYLLA_PROMETHEUS_PORT):
+        evidence.append(
+            {
+                "source": "scylla_native_prometheus",
+                "container": "",
+                "port": port or str(_SCYLLA_PROMETHEUS_PORT),
+                "path": path,
+                "scrape_enabled": "true" if scrape else "unknown",
+            }
+        )
+    if not evidence:
+        for container in getattr(getattr(pod, "spec", None), "containers", None) or []:
+            container_name = str(getattr(container, "name", "") or "")
+            image = str(getattr(container, "image", "") or "")
+            for port_item in getattr(container, "ports", None) or []:
+                port_number = getattr(port_item, "container_port", None)
+                port_name = str(getattr(port_item, "name", "") or "").lower()
+                if int(port_number or 0) == _SCYLLA_PROMETHEUS_PORT or "prometheus" in port_name or "metrics" in port_name:
+                    evidence.append(
+                        {
+                            "source": "scylla_native_prometheus",
+                            "container": container_name,
+                            "image": image,
+                            "port": str(port_number or ""),
+                            "path": path,
+                            "scrape_enabled": "true" if scrape else "unknown",
+                        }
+                    )
+                    break
+            if evidence:
+                break
+    labels = dict(getattr(metadata, "labels", None) or {})
+    label_text = " ".join([*labels.keys(), *labels.values()]).lower()
+    if "scylladbmonitoring" in label_text or "scylladb-monitoring" in label_text:
+        evidence.append(
+            {
+                "source": "scylladb_monitoring_pipeline",
+                "container": "",
+                "port": "",
+                "path": "",
+                "scrape_enabled": "unknown",
+            }
+        )
+    return evidence[:4]
+
+
+def _resolve_scylladb_metrics_project_id(requested: Optional[str]) -> str:
+    if requested:
+        return str(requested)
+    configured = os.getenv("DBA_SCYLLADB_METRICS_PROJECT_ID")
+    if configured:
+        return configured
+    return resolve_metrics_project_id(None)
+
+
+def _scylladb_service_monitor_evidence(
+    v1: Any,
+    namespace: str,
+    pod: Any,
+) -> tuple[list[dict[str, str]], list[str]]:
+    """Read existing ServiceMonitor selector evidence without installing anything."""
+    metadata = getattr(pod, "metadata", None)
+    labels = dict(getattr(metadata, "labels", None) or {})
+    evidence: list[dict[str, str]] = []
+    errors: list[str] = []
+    try:
+        custom = _scylladb_custom_objects(v1)
+        response = custom.list_namespaced_custom_object(
+            group="monitoring.coreos.com",
+            version="v1",
+            namespace=namespace,
+            plural="servicemonitors",
+        )
+    except Exception as exc:
+        message = str(exc)
+        if "404" in message or "not found" in message.lower():
+            errors.append("ServiceMonitor discovery: CRD or namespace was not found.")
+        elif "403" in message or "forbidden" in message.lower():
+            errors.append("ServiceMonitor discovery denied (optional read-only CRD permission).")
+        else:
+            errors.append(f"ServiceMonitor discovery unavailable: {_scylladb_redacted_text(exc, 160)}")
+        return evidence, errors
+    for monitor in (response.get("items") or [])[:20]:
+        spec = monitor.get("spec") or {}
+        selector = ((spec.get("selector") or {}).get("matchLabels") or {})
+        if not selector or not all(labels.get(key) == str(value) for key, value in selector.items()):
+            continue
+        monitor_metadata = monitor.get("metadata") or {}
+        ports = []
+        for endpoint in (spec.get("endpoints") or [])[:4]:
+            port = endpoint.get("port") or endpoint.get("targetPort") or ""
+            if str(port):
+                ports.append(str(port))
+        evidence.append(
+            {
+                "source": "service_monitor",
+                "name": str(monitor_metadata.get("name", "")),
+                "ports": ",".join(ports),
+            }
+        )
+        if len(evidence) >= 4:
+            break
+    return evidence, errors
+
+
+def _read_scylladb_monitoring_series(
+    project_id: str,
+    start_time: datetime,
+    end_time: datetime,
+    target_namespace: str,
+    target_pod: str,
+) -> dict[str, dict[str, Any]]:
+    return read_monitoring_series(
+        project_id,
+        start_time,
+        end_time,
+        [(target_namespace, target_pod)],
+        SCYLLADB_METRIC_ALIASES,
+        SCYLLADB_METRIC_KINDS,
+        descriptor_prefix="prometheus.googleapis.com/",
+    )
+
+
+def _scylladb_counter_change(samples: list[MetricSample], window_seconds: float) -> tuple[float, int]:
+    grouped: dict[tuple[tuple[str, str], ...], list[MetricSample]] = {}
+    for sample in samples:
+        grouped.setdefault(tuple(sorted(sample.labels.items())), []).append(sample)
+    positive_delta = 0.0
+    restarts = 0
+    for series in grouped.values():
+        series.sort(key=lambda item: item.timestamp)
+        previous: Optional[float] = None
+        for sample in series:
+            value = float(sample.value)
+            if previous is not None:
+                if value < previous:
+                    restarts += 1
+                positive_delta += max(0.0, value - previous)
+                previous = value
+            else:
+                previous = value
+    if restarts == 0 and len(grouped) == 1:
+        series = next(iter(grouped.values()))
+        positive_delta = max(0.0, float(series[-1].value) - float(series[0].value))
+    return positive_delta, restarts
+
+
+def _scylladb_metric_change(metric: Optional[dict[str, Any]], window_seconds: float) -> dict[str, Any]:
+    if not metric or not metric.get("samples"):
+        return {"available": False, "reason": "metric not reported"}
+    samples = list(metric["samples"])
+    result: dict[str, Any] = {
+        "available": True,
+        "metric_type": metric["metric_type"],
+        "kind": metric["kind"],
+        "sample_count": len(samples),
+        "window_seconds": window_seconds,
+    }
+    if metric["kind"] == "counter":
+        change, restarts = _scylladb_counter_change(samples, window_seconds)
+        result.update({"first": float(samples[0].value), "latest": float(samples[-1].value), "change": change})
+        if window_seconds > 0:
+            result["rate_per_second"] = change / window_seconds
+        if restarts:
+            result["restarts"] = restarts
+            result["note"] = "counter decrease treated as restart or reset evidence; no negative rate was calculated"
+    else:
+        values = [float(sample.value) for sample in samples]
+        latest = values[-1]
+        result.update({"first": values[0], "latest": latest, "change": latest - values[0], "mean": sum(values) / len(values)})
+    return result
+
+
+def _scylladb_latency_percentiles(metric: Optional[dict[str, Any]]) -> dict[str, Any]:
+    if not metric or not metric.get("samples"):
+        return {"available": False, "reason": "latency summary metric not reported"}
+    samples = list(metric["samples"])
+    by_quantile: dict[str, MetricSample] = {}
+    for sample in samples:
+        quantile = str(sample.labels.get("quantile", "")).strip()
+        if quantile:
+            previous = by_quantile.get(quantile)
+            if previous is None or sample.timestamp >= previous.timestamp:
+                by_quantile[quantile] = sample
+    if not by_quantile:
+        return {"available": False, "reason": "quantile labels unavailable"}
+    values = {quantile: float(sample.value) for quantile, sample in by_quantile.items()}
+    p50 = next((values[name] for name in ("0.5", "0.50", "50") if name in values), None)
+    p99 = next((values[name] for name in ("0.99", "99") if name in values), None)
+    if p50 is None and p99 is None:
+        return {"available": False, "reason": "p50/p99 quantile labels unavailable"}
+    return {
+        "available": True,
+        "metric_type": metric["metric_type"],
+        "p50": p50,
+        "p99": p99,
+        "quantiles": values,
+        "sample_count": len(samples),
+    }
+
+
+def _scylladb_cache_hit_rate(metrics: dict[str, dict[str, Any]], trends: dict[str, Any]) -> Optional[float]:
+    direct = trends.get("cache_hit_rate")
+    if isinstance(direct, dict) and direct.get("available"):
+        return float(direct["latest"])
+    hits = trends.get("cache_hits_total")
+    misses = trends.get("cache_misses_total")
+    if isinstance(hits, dict) and isinstance(misses, dict) and hits.get("available") and misses.get("available"):
+        denominator = float(hits.get("change", 0.0)) + float(misses.get("change", 0.0))
+        if denominator > 0:
+            return float(hits.get("change", 0.0)) / denominator
+    metric = metrics.get("cache_hit_rate")
+    if metric and metric.get("samples"):
+        return float(metric["samples"][-1].value)
+    return None
+
+
+def get_scylladb_metrics_trends(
+    namespace: Optional[str] = None,
+    pod: Optional[str] = None,
+    hours: int = 24,
+    project_id: Optional[str] = None,
+    output_mode: str = "human",
+) -> str:
+    """Report ScyllaDB trends from an existing Prometheus-compatible pipeline.
+
+    This tool reads Cloud Monitoring/Managed Prometheus only. It never probes
+    pod/exec, installs an exporter, or uses point-in-time diagnostics as a
+    trend fallback.
+    """
+    tool = "get_scylladb_metrics_trends"
+    try:
+        mode = _scylladb_output_mode(output_mode)
+        try:
+            window_hours = int(hours)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("hours must be an integer.") from exc
+        window_hours = max(1, min(_SCYLLA_METRICS_HOURS_MAX, window_hours))
+        if pod and not namespace:
+            raise ValueError("A namespace is required when pod is specified.")
+        from .tools import _load_kubernetes_client
+
+        v1 = _load_kubernetes_client()
+        pods = _scylladb_pod_candidates(v1, namespace, pod, None)
+        if not pods:
+            raise RuntimeError(
+                "No ScyllaDB database node pods found. Use find_database_pods with 'scylladb' to confirm labels."
+            )
+        selected = sorted(pods, key=lambda item: (item.metadata.namespace, item.metadata.name))[0]
+        target_namespace = str(getattr(getattr(selected, "metadata", None), "namespace", None) or namespace)
+        target_pod = str(getattr(getattr(selected, "metadata", None), "name", None) or pod)
+        endpoint_evidence = _scylladb_metrics_endpoint_evidence(selected)
+        service_monitor_evidence, service_monitor_errors = _scylladb_service_monitor_evidence(
+            v1,
+            target_namespace,
+            selected,
+        )
+        endpoint_evidence.extend(service_monitor_evidence)
+        end_time = datetime.now(timezone.utc)
+        start_time = end_time - timedelta(hours=window_hours)
+        project = _resolve_scylladb_metrics_project_id(project_id)
+        metrics = _read_scylladb_monitoring_series(project, start_time, end_time, target_namespace, target_pod)
+        if not metrics:
+            raise RuntimeError(
+                "No matching scylla_* ScyllaDB Monitoring, native Prometheus, ServiceMonitor, or Google Managed "
+                "Prometheus series were found. Enable or verify the existing metrics pipeline; pod/exec is not a "
+                "trend fallback."
+                + (f" ServiceMonitor evidence: {'; '.join(service_monitor_errors)}." if service_monitor_errors else "")
+            )
+        trends = {
+            name: _scylladb_metric_change(metrics.get(name), (end_time - start_time).total_seconds())
+            for name in (
+                "read_requests_total",
+                "write_requests_total",
+                "cql_query_requests_total",
+                "cql_execute_requests_total",
+                "cql_batch_requests_total",
+                "read_timeouts_total",
+                "write_timeouts_total",
+                "range_timeouts_total",
+                "read_unavailable_total",
+                "write_unavailable_total",
+                "requests_shed_total",
+                "database_reads_shed_total",
+                "reactor_utilization",
+                "cache_hits_total",
+                "cache_misses_total",
+                "cache_hit_rate",
+                "pending_compactions",
+                "running_compactions",
+                "hints_written_total",
+                "hints_sent_total",
+                "disk_free_bytes",
+                "connections",
+            )
+        }
+        trends["read_latency_percentiles"] = _scylladb_latency_percentiles(metrics.get("read_latency_summary"))
+        trends["write_latency_percentiles"] = _scylladb_latency_percentiles(metrics.get("write_latency_summary"))
+    except Exception as exc:
+        return _scylladb_tool_error(tool, f"Metrics unavailable: {_scylladb_redacted_text(exc, 320)}", output_mode)
+
+    reset_count = sum(int(item.get("restarts", 0)) for item in trends.values() if isinstance(item, dict))
+    lines = [
+        f"ScyllaDB metrics trends for {target_namespace}/{target_pod}:",
+        f"- Window: last {window_hours} hours (metrics-only; no pod/exec was used).",
+        "- Source: existing Google Cloud Monitoring/Managed Prometheus data.",
+    ]
+    if endpoint_evidence:
+        lines.append("- Endpoint evidence: " + ", ".join(sorted({item["source"] for item in endpoint_evidence})) + ".")
+    else:
+        lines.append("- Endpoint evidence: none in pod metadata; matching series came from the existing monitoring pipeline.")
+    for name, data in trends.items():
+        if name.endswith("_percentiles"):
+            if not data.get("available"):
+                lines.append(f"- {name}: unavailable ({data.get('reason', 'unavailable')}).")
+            else:
+                line = f"- {name}:"
+                if data.get("p50") is not None:
+                    line += f" p50={float(data['p50']):.6g}"
+                if data.get("p99") is not None:
+                    line += f" p99={float(data['p99']):.6g}"
+                lines.append(line)
+            continue
+        if not data.get("available"):
+            lines.append(f"- {name}: unavailable ({data.get('reason', 'unavailable')}).")
+            continue
+        line = f"- {name}: latest={float(data['latest']):.6g}, change={float(data['change']):.6g}, samples={data['sample_count']}"
+        if data.get("rate_per_second") is not None:
+            line += f", rate={float(data['rate_per_second']):.6g}/s"
+        if data.get("mean") is not None:
+            line += f", mean={float(data['mean']):.6g}"
+        if data.get("restarts"):
+            line += f", restarts={int(data['restarts'])}"
+        lines.append(line)
+    hit_rate = _scylladb_cache_hit_rate(metrics, trends)
+    if hit_rate is not None:
+        lines.append(f"- Derived cache hit rate: {hit_rate:.1%}.")
+    if reset_count:
+        lines.append(
+            f"- Counter decreases observed: {reset_count}; rates are non-negative and treat decreases as restart/reset evidence."
+        )
+    lines.extend(
+        [
+            "",
+            "Trends are observations, not causal proof. Use the existing pod-local ScyllaDB reports for point-in-time forensics.",
+            "No changes were made; this analysis is advisory only.",
+        ]
+    )
+    return _scylladb_tool_output(
+        tool,
+        "\n".join(lines),
+        mode,
+        metadata={
+            "namespace": target_namespace,
+            "pod": target_pod,
+            "hours": window_hours,
+            "metrics_source": "cloud_monitoring",
+            "endpoint_discovered": bool(endpoint_evidence),
+            "endpoint_evidence": endpoint_evidence,
+            "service_monitor_evidence": service_monitor_evidence,
+            "service_monitor_errors": service_monitor_errors,
+            "metrics_reported": sorted(metrics),
+            "counter_resets": reset_count,
+            "cache_hit_rate": hit_rate,
+            "trends": trends,
+        },
+    )
+
+
+def _scylladb_snapshot_tablestats(output: object) -> dict[str, float]:
+    """Retain only the first non-system table's selected numeric nodetool fields."""
+    values: dict[str, float] = {}
+    current_table = ""
+    for raw_line in str(output or "").splitlines():
+        line = raw_line.strip()
+        table_match = re.match(r"^(?:Table|Keyspace)\s*:\s*(\S+)", line, re.IGNORECASE)
+        if table_match:
+            current_table = table_match.group(1)
+            if not current_table.startswith("system"):
+                continue
+            current_table = ""
+        if not current_table:
+            continue
+        patterns = (
+            ("sstable_count", r"(?i)^(?:SSTable|sstables?)\s+count\s*[:=]\s*([0-9.,]+)"),
+            ("space_used_live_bytes", r"(?i)^Space used \(live\)[^:]*:\s*([0-9.,]+)"),
+            ("read_count_total", r"(?i)^Read Count\s*[:=]\s*([0-9.,]+)"),
+            ("write_count_total", r"(?i)^Write Count\s*[:=]\s*([0-9.,]+)"),
+            ("read_latency_ms", r"(?i)^Read Latency\s*[:=]\s*([0-9.,]+)"),
+            ("write_latency_ms", r"(?i)^Write Latency\s*[:=]\s*([0-9.,]+)"),
+        )
+        for name, pattern in patterns:
+            if name in values:
+                continue
+            match = re.match(pattern, line)
+            if match:
+                value = _scylladb_number(match.group(1).replace(",", ""))
+                if value is not None:
+                    values[name] = value
+    return values
+
+
+def _read_scylladb_snapshot(namespace: str, pod: str, container: Optional[str]) -> tuple[dict[str, Any], list[str]]:
+    """Read only selected numeric fields for one snapshot; no raw output is retained."""
+    snapshot: dict[str, Any] = {}
+    errors: list[str] = []
+    sources = (
+        ("nodetool_info", ["nodetool", "info"]),
+        ("compactionstats", ["nodetool", "compactionstats", "-H"]),
+        ("netstats", ["nodetool", "netstats"]),
+        ("tablestats", ["nodetool", "tablestats"]),
+    )
+    for source, command in sources:
+        try:
+            output = _run_nodetool(namespace, pod, command, container, timeout_seconds=60)
+            if source == "nodetool_info":
+                snapshot[source] = _scylladb_nodetool_counts(
+                    output,
+                    ("Read Latency", "Write Latency", "Exception count", "Pending tasks"),
+                )
+            elif source == "compactionstats":
+                _active, pending = _scylladb_parse_compactionstats(output)
+                snapshot[source] = {"pending_compactions": float(pending)}
+            elif source == "netstats":
+                summary = _scylladb_netstats_summary(output)
+                snapshot[source] = {
+                    name: float(value)
+                    for name, value in summary.items()
+                    if isinstance(value, (int, float))
+                }
+            else:
+                snapshot[source] = _scylladb_snapshot_tablestats(output)
+        except Exception as exc:
+            snapshot[source] = {}
+            errors.append(f"{source}: {_scylladb_redacted_text(exc, 240)}")
+    try:
+        client_rows, _ = _run_cql_template(
+            namespace,
+            pod,
+            "scylladb_clients.v1",
+            container=container,
+            operation="scylladb_clients_read",
+            request_timeout=60,
+        )
+        snapshot["system_clients"] = {"connection_count": float(len(client_rows))}
+    except Exception as exc:
+        snapshot["system_clients"] = {}
+        errors.append(f"system_clients: {_scylladb_redacted_text(exc, 240)}")
+    return snapshot, errors
+
+
+_SCYLLA_SNAPSHOT_COUNTER_FIELDS = {"read_count_total", "write_count_total"}
+_SCYLLA_SNAPSHOT_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("read_count_total", ("tablestats",)),
+    ("write_count_total", ("tablestats",)),
+    ("sstable_count", ("tablestats",)),
+    ("space_used_live_bytes", ("tablestats",)),
+    ("read_latency_ms", ("tablestats", "nodetool_info")),
+    ("write_latency_ms", ("tablestats", "nodetool_info")),
+    ("pending_compactions", ("compactionstats",)),
+    ("hints_in_transit_bytes", ("netstats",)),
+    ("connection_count", ("system_clients",)),
+)
+
+
+def _scylladb_snapshot_value(
+    snapshot: Mapping[str, Any],
+    sources: tuple[str, ...],
+    field_name: str,
+) -> Optional[float]:
+    for source in sources:
+        values = snapshot.get(source) or {}
+        value = values.get(field_name) if isinstance(values, Mapping) else None
+        number = _scylladb_number(value)
+        if number is not None:
+            return number
+    return None
+
+
+def _scylladb_snapshot_delta(first: Mapping[str, Any], second: Mapping[str, Any], interval_seconds: float) -> dict[str, Any]:
+    deltas: dict[str, Any] = {}
+    for name, sources in _SCYLLA_SNAPSHOT_FIELDS:
+        first_value = _scylladb_snapshot_value(first, sources, name)
+        second_value = _scylladb_snapshot_value(second, sources, name)
+        if first_value is None or second_value is None:
+            deltas[name] = {"available": False, "reason": "selected value unavailable"}
+            continue
+        change = second_value - first_value
+        result: dict[str, Any] = {"available": True, "first": first_value, "second": second_value, "change": change}
+        if interval_seconds > 0:
+            result["rate_per_second"] = change / interval_seconds
+        if name in _SCYLLA_SNAPSHOT_COUNTER_FIELDS and change < 0:
+            result["change"] = 0.0
+            result["rate_per_second"] = 0.0
+            result["restart_or_reset"] = True
+            result["note"] = "counter decrease treated as restart or reset evidence; no negative rate"
+        deltas[name] = result
+    return deltas
+
+
+def get_scylladb_snapshot_diff(
+    namespace: str,
+    pod: str,
+    interval_minutes: int = 5,
+    output_mode: str = "human",
+    *,
+    container: Optional[str] = None,
+) -> str:
+    """Compare two bounded ScyllaDB nodetool and system.clients snapshots."""
+    tool = "get_scylladb_snapshot_diff"
+    try:
+        mode = _scylladb_output_mode(output_mode)
+        try:
+            interval = int(interval_minutes)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("interval_minutes must be an integer.") from exc
+        interval = max(1, min(_SCYLLA_SNAPSHOT_INTERVAL_MAX_MINUTES, interval))
+        if not str(namespace or "").strip() or not str(pod or "").strip():
+            raise ValueError("namespace and pod are required for a snapshot diff.")
+        from .tools import _load_kubernetes_client
+
+        v1 = _load_kubernetes_client()
+        pods = _scylladb_pod_candidates(v1, str(namespace), str(pod), None)
+        if not pods:
+            raise RuntimeError("No matching ScyllaDB database node pod was found.")
+        selected = pods[0]
+        target_namespace = str(getattr(getattr(selected, "metadata", None), "namespace", "") or namespace)
+        target_pod = str(getattr(getattr(selected, "metadata", None), "name", "") or pod)
+        first, first_errors = _read_scylladb_snapshot(target_namespace, target_pod, container)
+        time.sleep(interval * 60)
+        second, second_errors = _read_scylladb_snapshot(target_namespace, target_pod, container)
+        deltas = _scylladb_snapshot_delta(first, second, interval * 60)
+    except Exception as exc:
+        return _scylladb_tool_error(tool, f"Error preparing ScyllaDB snapshot diff: {_scylladb_redacted_text(exc, 320)}", output_mode)
+
+    errors = [*first_errors, *second_errors]
+    lines = [
+        f"ScyllaDB snapshot diff for {target_namespace}/{target_pod}:",
+        f"- Interval: {interval} minutes (bounded; only selected numeric fields were retained).",
+        "- Sources: nodetool info/compactionstats/netstats/tablestats and system.clients where readable.",
+        "",
+        "Selected deltas:",
+    ]
+    for name, data in deltas.items():
+        if not data.get("available"):
+            lines.append(f"- {name}: unavailable ({data.get('reason', 'unavailable')}).")
+            continue
+        line = f"- {name}: {data['first']:.6g} -> {data['second']:.6g} (change={data['change']:.6g}"
+        if data.get("rate_per_second") is not None:
+            line += f", rate={data['rate_per_second']:.6g}/s"
+        line += ")"
+        if data.get("note"):
+            line += f"; {data['note']}"
+        lines.append(line)
+    lines.extend(["", "Evidence gaps:"])
+    if errors:
+        lines.extend(f"- {_scylladb_redacted_text(error, 320)}" for error in errors)
+    else:
+        lines.append("- None in the selected sources.")
+    lines.extend(
+        [
+            "",
+            "This comparison is observational, not causal proof. It contains no credentials, secrets, or raw command output.",
+            "No changes were made; this analysis is advisory only.",
+        ]
+    )
+    return _scylladb_tool_output(
+        tool,
+        "\n".join(lines),
+        mode,
+        metadata={
+            "namespace": target_namespace,
+            "pod": target_pod,
+            "interval_minutes": interval,
+            "snapshots": [
+                {"retained_sources": sorted(source for source, values in first.items() if values)},
+                {"retained_sources": sorted(source for source, values in second.items() if values)},
+            ],
+            "deltas": deltas,
+            "evidence_errors": errors,
         },
     )

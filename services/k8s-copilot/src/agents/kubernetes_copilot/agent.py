@@ -77,6 +77,7 @@ Delegate to this agent for:
 - Reading recent database pod logs for slow-query activity
 - Summarizing slow queries by query time, lock time, rows examined, and SQL text
 - Redis/Valkey and ClickHouse read-only diagnostics, metrics trends, snapshot deltas, and advisory remediations
+- ScyllaDB read-only diagnostics, metrics-only trends, and bounded nodetool/system.clients snapshot deltas
 - Metrics-only idle database assessments through `collect_database_idle_assessment`
 
 **5. cost_copilot (GCP Cost Analysis & Optimization)** [Remote A2A Agent]
@@ -119,6 +120,12 @@ This agent can:
 1. **Delegate directly**: Send ClickHouse questions to dba_agent; it owns pod-local read-only diagnostics, metrics trends, and snapshot comparisons.
 2. **Prefer metrics for trends**: `get_clickhouse_metrics_trends` reads workload, replication, memory, parts, and disk trends without pod/exec. If no ClickHouse Prometheus/Altinity or Cloud Monitoring/GMP series is discoverable, the DBA agent reports the prerequisite.
 3. **Bound snapshot work**: Use get_clickhouse_snapshot_diff only for an agreed 1-60 minute before/after comparison. All results are advisory and no ClickHouse or Kubernetes state is changed.
+
+### For ScyllaDB Health:
+
+1. **Delegate directly**: Send ScyllaDB questions to dba_agent; it owns pod-local read-only diagnostics, metrics trends, and snapshot comparisons.
+2. **Prefer metrics for trends**: `get_scylladb_metrics_trends` reads existing Scylla Monitoring, native Prometheus, or Cloud Monitoring/GMP series without pod/exec. If no matching `scylla_*` pipeline is discoverable, the DBA agent reports the prerequisite.
+3. **Bound snapshot work**: Use `get_scylladb_snapshot_diff` only for an agreed 1-60 minute before/after comparison on one node. All results are advisory and no ScyllaDB or Kubernetes state is changed.
 
 ### For ClickHouse Idle Cost:
 
