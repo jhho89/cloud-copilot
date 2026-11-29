@@ -25,6 +25,23 @@ _SCYLLA_PARTITION_ROW_LIMIT = 50
 _SCYLLA_HASH_KEY_LIMIT = 16
 _SCYLLA_WORKLOAD_POD_LIMIT = 3
 _SCYLLA_GOSSIP_STALE_SECONDS = 900
+_SCYLLA_REMEDIATION_CATEGORIES = (
+    "data_model",
+    "query_pattern",
+    "compaction",
+    "tombstones",
+    "repair",
+    "topology",
+    "shard_balance",
+    "memory",
+    "storage",
+    "clients",
+)
+_SCYLLA_REMEDIATION_PARTITION_SECONDS = 5
+_SCYLLA_REMEDIATION_PENDING_COMPACTIONS = 20
+_SCYLLA_REMEDIATION_COMPACTION_RATIO = 1.3
+_SCYLLA_REMEDIATION_DISK_USED_PERCENT = 80.0
+_SCYLLA_REMEDIATION_REACTOR_PERCENT = 90.0
 _SCYLLA_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?$")
 _SCYLLA_SECRET_TEXT_RE = re.compile(
     r"(?i)\b(password|passwd|secret|token|credential|authorization|api[_-]?key)\s*[:=]\s*[^,;\s]+"
@@ -102,6 +119,37 @@ class ScyllaDataModelAdvice:
             f"  - Migration/recompaction: {self.migration_cost}; {self.recompaction_cost}",
             "  - No change was applied.",
         ]
+
+
+@dataclass(frozen=True)
+class ScyllaRemediationCard:
+    """One advisory ScyllaDB remediation card correlated from existing evidence."""
+
+    id: str
+    category: str
+    title: str
+    severity: str
+    evidence: tuple[str, ...]
+    change: str
+    risk: str
+    approver: str
+    operator_command: str = ""
+
+    def render(self) -> list[str]:
+        lines = [
+            f"- {self.severity} | {self.category} | {self.title}",
+            *(f"  - Evidence: {item}" for item in self.evidence),
+            f"  - Suggested change: {self.change}",
+            f"  - Risk/trade-off: {self.risk}",
+            f"  - Required approver: {self.approver}",
+        ]
+        if self.operator_command:
+            lines.append(
+                "  - Operator execution only (the agent must not run): "
+                f"`{self.operator_command}`."
+            )
+        lines.append("  - No change was applied.")
+        return lines
 
 @dataclass
 class ScyllaClientSummary:
@@ -3981,6 +4029,1063 @@ def get_scylladb_topology_report(
     )
 
 
+def _scylladb_remediation_id(category: str, title: str, evidence: tuple[str, ...]) -> str:
+    digest = hashlib.sha256(
+        f"{category}|{title}|{'|'.join(evidence)}".encode("utf-8")
+    ).hexdigest()[:12]
+    return f"scylladb-{category}-{digest}"
+
+
+def _scylladb_remediation_card(
+    category: str,
+    title: str,
+    severity: str,
+    evidence: list[str] | tuple[str, ...],
+    change: str,
+    risk: str,
+    approver: str,
+    operator_command: str = "",
+) -> ScyllaRemediationCard:
+    linked = tuple(item for item in evidence if item)
+    if not linked:
+        linked = ("No triggering measurement was available.",)
+    return ScyllaRemediationCard(
+        id=_scylladb_remediation_id(category, title, linked),
+        category=category,
+        title=title,
+        severity=severity,
+        evidence=linked,
+        change=change,
+        risk=risk,
+        approver=approver,
+        operator_command=operator_command,
+    )
+
+
+def _scylladb_remediation_advice_category(advice: ScyllaDataModelAdvice) -> str:
+    title = advice.title.lower()
+    if any(token in title for token in ("allow filtering", "range reads", "paging/limits", "prepared statements")):
+        return "query_pattern"
+    return "data_model"
+
+
+def _scylladb_remediation_data_model_cards(
+    recommendations: list[ScyllaDataModelAdvice],
+) -> list[ScyllaRemediationCard]:
+    cards: list[ScyllaRemediationCard] = []
+    for advice in recommendations:
+        if advice.title.startswith("Confirm tablet mode assumptions"):
+            continue
+        category = _scylladb_remediation_advice_category(advice)
+        cards.append(
+            _scylladb_remediation_card(
+                category,
+                advice.title,
+                advice.severity,
+                advice.evidence,
+                advice.change,
+                f"{advice.risk} {advice.migration_cost}; {advice.recompaction_cost}",
+                "Database owner and service owner",
+            )
+        )
+    return cards
+
+
+def _scylladb_remediation_query_cards(
+    aggregates: list[ScyllaSlowQueryAggregate],
+    columns: list[dict[str, Any]],
+) -> list[ScyllaRemediationCard]:
+    cards: list[ScyllaRemediationCard] = []
+    partition_keys = _scylladb_partition_keys(columns)
+    seen: set[str] = set()
+    for aggregate in aggregates:
+        patterns, findings = _scylladb_pattern_summary(aggregate, partition_keys)
+        target = f"{aggregate.keyspace}.{aggregate.table}" if aggregate.keyspace else aggregate.table
+        latency = (
+            f"p50={aggregate.p50_duration_ms:.1f}ms; p99={aggregate.p99_duration_ms:.1f}ms; "
+            f"runs={aggregate.run_count}; range_rows={aggregate.range_scan_count}."
+        )
+        for pattern, finding in zip(patterns, findings, strict=False):
+            if pattern in seen or pattern in {"secondary_index_or_unbounded_scan"}:
+                continue
+            seen.add(pattern)
+            if pattern == "allow_filtering":
+                cards.append(
+                    _scylladb_remediation_card(
+                        "query_pattern",
+                        "Replace ALLOW FILTERING reads",
+                        "high",
+                        (finding, latency),
+                        "Model the predicate in a denormalized table or restrict the read to a full partition; let the operator review the access pattern first.",
+                        "Denormalization adds storage and write amplification, while restricting the query may change caller behavior.",
+                        "Database owner and service owner",
+                        f"nodetool tablehistograms {target}" if target and "." in target else "",
+                    )
+                )
+            elif pattern == "multi_partition_in":
+                cards.append(
+                    _scylladb_remediation_card(
+                        "query_pattern",
+                        "Bound multi-partition IN reads",
+                        "medium",
+                        (finding, latency),
+                        "Reduce the IN list or use a query-specific lookup table; verify cardinality before changing the application.",
+                        "Large IN lists fan out across partitions and can increase coordinator latency.",
+                        "Service owner",
+                    )
+                )
+            elif pattern == "range_scan":
+                cards.append(
+                    _scylladb_remediation_card(
+                        "query_pattern",
+                        "Anchor range reads",
+                        "medium",
+                        (finding, latency),
+                        "Use a full partition key plus clustering bounds and explicit paging rather than open-ended predicates.",
+                        "A changed scan shape can alter result order or omit data unless the application is migrated carefully.",
+                        "Service owner",
+                    )
+                )
+            elif pattern == "paging_or_limit_gap":
+                cards.append(
+                    _scylladb_remediation_card(
+                        "query_pattern",
+                        "Review paging and limits",
+                        "medium",
+                        (finding, latency),
+                        "Set an explicit driver page size and iterate only as many pages as the caller consumes.",
+                        "Very small pages add round trips; very large pages amplify latency and memory pressure.",
+                        "Service owner",
+                    )
+                )
+            elif pattern == "unprepared_statement":
+                cards.append(
+                    _scylladb_remediation_card(
+                        "query_pattern",
+                        "Use bound and prepared statements",
+                        "medium",
+                        (finding, latency),
+                        "Move values into driver bound parameters and validate statement reuse across the client pool.",
+                        "Driver statement caching and topology-aware routing must be validated before rolling out the client change.",
+                        "Service owner",
+                    )
+                )
+            elif pattern == "lwt":
+                cards.append(
+                    _scylladb_remediation_card(
+                        "query_pattern",
+                        "Review lightweight transactions",
+                        "medium",
+                        (finding, latency),
+                        "Check contention and remove LWTs where a non-transactional or application-managed pattern is safe.",
+                        "LWTs can add coordination latency and retries; semantics must be reviewed with the service owner.",
+                        "Service owner",
+                    )
+                )
+    return cards
+
+
+def _scylladb_remediation_compaction_cards(evidence: Mapping[str, Any]) -> list[ScyllaRemediationCard]:
+    cards: list[ScyllaRemediationCard] = []
+    pending = _scylladb_number(evidence.get("pending_compactions"))
+    active = _scylladb_number(evidence.get("active_compactions"))
+    throughput = _scylladb_number(evidence.get("compaction_throughput"))
+    ratios = [value for value in (evidence.get("history_ratios") or []) if value is not None and value > 0]
+    if pending is not None and pending > _SCYLLA_REMEDIATION_PENDING_COMPACTIONS:
+        cards.append(
+            _scylladb_remediation_card(
+                "compaction",
+                "Review compaction backlog",
+                "high" if pending > 50 else "medium",
+                (f"nodetool compactionstats -H reported pending_compactions={pending:g}; active={active if active is not None else 'unknown'}.",),
+                "Review disk headroom and compaction throughput with the operator before considering any concurrency change.",
+                "Increasing compaction throughput can compete with application reads, writes, and repair work.",
+                "Database owner",
+                "nodetool compactionstats -H",
+            )
+        )
+    if ratios and max(ratios) > _SCYLLA_REMEDIATION_COMPACTION_RATIO:
+        cards.append(
+            _scylladb_remediation_card(
+                "compaction",
+                "Review compaction amplification",
+                "medium",
+                (f"system.compaction_history/nodetool compactionhistory showed maximum bytes_in/bytes_out ratio={max(ratios):.2f}.",),
+                "Correlate write churn and strategy suitability with the table owner; do not infer a strategy change from one bounded sample.",
+                "A strategy or schema change can change read/write amplification and may require operator-controlled migration.",
+                "Database owner",
+            )
+        )
+    if throughput is not None and throughput == 0 and pending is not None and pending > 0:
+        cards.append(
+            _scylladb_remediation_card(
+                "compaction",
+                "Review disabled compaction throughput",
+                "medium",
+                (f"getcompactionthroughput reported {throughput:g} while pending_compactions={pending:g}.",),
+                "Ask the operator whether this is an intentional maintenance setting and review restoring planned throughput.",
+                "Restoring throughput increases background I/O and can affect latency during peak load.",
+                "Database owner",
+            )
+        )
+    return cards
+
+
+def _scylladb_remediation_tombstone_cards(evidence: Mapping[str, Any]) -> list[ScyllaRemediationCard]:
+    cards: list[ScyllaRemediationCard] = []
+    tombstone = _scylladb_number(evidence.get("tombstone_evidence"))
+    gc_grace = _scylladb_number(evidence.get("gc_grace_seconds"))
+    if tombstone is not None and tombstone > 10_000:
+        cards.append(
+            _scylladb_remediation_card(
+                "tombstones",
+                "Review tombstone accumulation",
+                "medium",
+                (f"tablestats exposed a tombstone-related value of {tombstone:g} for the selected evidence.",),
+                "Correlate deletes/TTL patterns and repair cadence with the table owner before changing data lifecycle settings.",
+                "Changing TTL or compaction affects retention, read amplification, and anti-entropy work.",
+                "Database owner and service owner",
+            )
+        )
+    if gc_grace is not None and gc_grace > 86_400:
+        cards.append(
+            _scylladb_remediation_card(
+                "tombstones",
+                "Review GC grace versus repair cadence",
+                "medium",
+                (f"table options reported gc_grace_seconds={gc_grace:g}.",),
+                "Verify completed repair cadence covers tombstone lifetime before evaluating a GC-grace change.",
+                "Shortening GC grace without adequate repair can resurrect deleted data.",
+                "Database owner",
+            )
+        )
+    return cards
+
+
+def _scylladb_remediation_repair_cards(evidence: Mapping[str, Any]) -> list[ScyllaRemediationCard]:
+    cards: list[ScyllaRemediationCard] = []
+    lines = list(evidence.get("repair_lines") or [])
+    unhealthy = [
+        line
+        for line in lines
+        if re.search(r"(?i)\b(failed|error|stopped|paused|unhealthy|aborted)\b", line)
+    ]
+    gc_grace = _scylladb_number(evidence.get("gc_grace_seconds"))
+    tombstone = _scylladb_number(evidence.get("tombstone_evidence"))
+    if unhealthy or ((gc_grace is not None and gc_grace > 86_400) and not lines):
+        trigger = unhealthy[0] if unhealthy else "Scylla Manager repair views were unavailable while tombstone/GC-grace evidence was present."
+        cards.append(
+            _scylladb_remediation_card(
+                "repair",
+                "Review repair cadence",
+                "medium",
+                (f"Repair evidence: {_scylladb_redacted_text(trigger, 240)}.",),
+                "Have the operator review Scylla Manager task history and repair cadence; the agent cannot create or change tasks.",
+                "Repair timing and concurrency can affect network, disk, and application latency.",
+                "Database owner",
+            )
+        )
+    elif tombstone is not None and tombstone > 10_000:
+        cards.append(
+            _scylladb_remediation_card(
+                "repair",
+                "Verify repair coverage for tombstones",
+                "low",
+                ("A tombstone-related tablestats value was observed; inspect the repair evidence section for completed cadence.",),
+                "Ask the operator to confirm repair coverage before considering TTL, GC-grace, or compaction changes.",
+                "Repair increases cluster I/O and should not be initiated automatically by the agent.",
+                "Database owner",
+            )
+        )
+    return cards
+
+
+def _scylladb_remediation_topology_cards(evidence: Mapping[str, Any]) -> list[ScyllaRemediationCard]:
+    cards: list[ScyllaRemediationCard] = []
+    nodes = list(evidence.get("nodes") or [])
+    token_values = [
+        int(_scylladb_number(node.get("tokens")))
+        for node in nodes
+        if _scylladb_number(node.get("tokens")) is not None and (_scylladb_number(node.get("tokens")) or 0) > 0
+    ]
+    if len(token_values) > 1 and max(token_values) >= min(token_values) * 2:
+        cards.append(
+            _scylladb_remediation_card(
+                "topology",
+                "Review token or tablet ownership balance",
+                "medium",
+                (f"Runtime topology evidence reported token counts from {min(token_values)} to {max(token_values)} across parsed nodes.",),
+                "Confirm ownership placement with topology and tablet-mode evidence before planning any rebalancing operation.",
+                "Ownership changes can trigger streaming and rebalancing I/O and should be operator-planned.",
+                "Database owner",
+            )
+        )
+    schema_versions = list(evidence.get("schema_versions") or [])
+    if len(schema_versions) > 1:
+        cards.append(
+            _scylladb_remediation_card(
+                "topology",
+                "Investigate schema disagreement",
+                "high",
+                (f"Topology metadata exposed {len(schema_versions)} distinct schema_version value(s).",),
+                "Have the operator compare node schema state and follow the platform's supported schema-agreement procedure.",
+                "Topology and schema operations can affect availability and require careful, sequential execution.",
+                "Database owner",
+            )
+        )
+    stale_gossip = list(evidence.get("stale_gossip") or [])
+    if stale_gossip:
+        cards.append(
+            _scylladb_remediation_card(
+                "topology",
+                "Review stale gossip evidence",
+                "medium",
+                (f"Gossip evidence showed {len(stale_gossip)} endpoint(s) older than {_SCYLLA_GOSSIP_STALE_SECONDS}s.",),
+                "Confirm node and network health from at least one other node before changing topology or restarting workloads.",
+                "Restart or topology changes without confirmation can worsen a transient failure.",
+                "Database owner and platform owner",
+            )
+        )
+    for risk in list(evidence.get("replication_risks") or []):
+        cards.append(
+            _scylladb_remediation_card(
+                "topology",
+                "Review replication and rack placement",
+                "medium",
+                (risk,),
+                "Compare keyspace RF with DC/rack topology and obtain explicit approval before any RF or placement change.",
+                "RF and placement changes affect availability, cost, consistency, and streaming load.",
+                "Database owner",
+            )
+        )
+    return cards
+
+
+def _scylladb_remediation_shard_cards(evidence: Mapping[str, Any]) -> list[ScyllaRemediationCard]:
+    cards: list[ScyllaRemediationCard] = []
+    hot_shards = list(evidence.get("hot_reactor_shards") or [])
+    if hot_shards:
+        sample = ", ".join(
+            f"shard={row.get('shard', row.get('shard_id', 'unknown'))}; utilization={row.get('utilization', row.get('cpu_utilization', row.get('busy_percent', row.get('value', 'unknown'))))}"
+            for row in hot_shards[:3]
+        )
+        cards.append(
+            _scylladb_remediation_card(
+                "shard_balance",
+                "Review hot shard utilization",
+                "high",
+                (f"system.scylla_reactor_utilization exposed {len(hot_shards)} shard(s) above {_SCYLLA_REMEDIATION_REACTOR_PERCENT:g}%; {sample}.",),
+                "Correlate partition and client distribution before any operator-approved CPU, shard, or schema change.",
+                "Changing resources or key placement can shift hotspots rather than eliminate them.",
+                "Database owner and platform owner",
+            )
+        )
+    quota_rows = list(evidence.get("scheduler_quota_violations") or [])
+    if quota_rows:
+        total = sum(_scylladb_number(row.get("task_quota_violations", row.get("quota_violations"))) or 0 for row in quota_rows)
+        if total > 0:
+            cards.append(
+                _scylladb_remediation_card(
+                    "shard_balance",
+                    "Review scheduler-group pressure",
+                    "medium",
+                    (f"system.scylla_scheduler_groups showed task_quota_violations totaling {total:g} in the bounded sample.",),
+                    "Correlate scheduler groups with workload before considering CPU/shard or scheduling changes.",
+                    "Resource or scheduling changes can starve background work or user traffic if not validated.",
+                    "Database owner and platform owner",
+                )
+            )
+    return cards
+
+
+def _scylladb_remediation_memory_cards(evidence: Mapping[str, Any]) -> list[ScyllaRemediationCard]:
+    cards: list[ScyllaRemediationCard] = []
+    allocation_failures = list(evidence.get("allocation_failure_rows") or [])
+    if allocation_failures:
+        cards.append(
+            _scylladb_remediation_card(
+                "memory",
+                "Review memory allocation failures",
+                "high",
+                (f"system.scylla_memory exposed allocation-failure evidence in {len(allocation_failures)} bounded row(s).",),
+                "Correlate workload, reserves, and Kubernetes memory envelope before any operator-approved resource change.",
+                "Raising a limit can mask a workload issue and may move pressure to disk or other nodes.",
+                "Database owner and platform owner",
+            )
+        )
+    cache_hits = _scylladb_number(evidence.get("cache_hits"))
+    cache_misses = _scylladb_number(evidence.get("cache_misses"))
+    if cache_hits is not None and cache_misses is not None and cache_hits + cache_misses > 0:
+        hit_rate = cache_hits / (cache_hits + cache_misses)
+        if hit_rate < 0.5:
+            cards.append(
+                _scylladb_remediation_card(
+                    "memory",
+                    "Review low cache hit rate",
+                    "medium",
+                    (f"Readable cache virtual-table evidence reported hits={cache_hits:g}, misses={cache_misses:g}, hit_rate={hit_rate:.1%}.",),
+                    "Correlate access pattern and working-set size with the table owner before considering memory or cache tuning.",
+                    "Memory changes can affect other shards, node stability, and disk load.",
+                    "Database owner",
+                )
+            )
+    return cards
+
+
+def _scylladb_remediation_storage_cards(evidence: Mapping[str, Any]) -> list[ScyllaRemediationCard]:
+    cards: list[ScyllaRemediationCard] = []
+    for row in list(evidence.get("disk_rows") or []):
+        used = _scylladb_number(row.get("used_percent"))
+        if used is not None and used > _SCYLLA_REMEDIATION_DISK_USED_PERCENT:
+            cards.append(
+                _scylladb_remediation_card(
+                    "storage",
+                    "Review disk pressure",
+                    "high" if used > 90 else "medium",
+                    (f"Read-only df evidence reported mount={row.get('mount', 'unknown')}; used_percent={used:g}.",),
+                    "Review storage headroom, snapshots, compaction, and retention with the operator; do not delete or move data automatically.",
+                    "Storage changes and deletions can affect backups, repair, compaction, and availability.",
+                    "Database owner and platform owner",
+                )
+            )
+    forgotten = list(evidence.get("forgotten_snapshots") or [])
+    if forgotten:
+        cards.append(
+            _scylladb_remediation_card(
+                "storage",
+                "Review snapshot retention",
+                "medium",
+                (f"nodetool listsnapshots showed {len(forgotten)} undated non-empty snapshot row(s).",),
+                "Have the operator confirm snapshot ownership and backup/retention policy before deleting anything.",
+                "Snapshots can protect recovery; deleting them can eliminate a restore point.",
+                "Database owner",
+                "nodetool listsnapshots",
+            )
+        )
+    return cards
+
+
+def _scylladb_remediation_client_cards(evidence: Mapping[str, Any]) -> list[ScyllaRemediationCard]:
+    cards: list[ScyllaRemediationCard] = []
+    summaries = list(evidence.get("client_summaries") or [])
+    missing = sum(summary.missing_shard_ids for summary in summaries)
+    if missing:
+        cards.append(
+            _scylladb_remediation_card(
+                "clients",
+                "Review client shard awareness",
+                "medium",
+                (f"system.clients showed {missing} sampled connection(s) without shard_id metadata.",),
+                "Validate shard-aware/token-aware driver routing and pool configuration in a staging environment first.",
+                "Client changes can alter connection distribution, retries, and load balance.",
+                "Service owner",
+            )
+        )
+    shard_totals = [len(summary.shard_ids) for summary in summaries]
+    if len(shard_totals) > 1 and max(shard_totals) >= max(2, min(shard_totals) * 3):
+        cards.append(
+            _scylladb_remediation_card(
+                "clients",
+                "Review shard connection balance",
+                "medium",
+                (f"Grouped client evidence had shard counts from {min(shard_totals)} to {max(shard_totals)}.",),
+                "Review pool sizing and load-balancing policy with the service owner; keep one rolling change at a time.",
+                "Connection changes can create retry storms or uneven shard load if applied without validation.",
+                "Service owner",
+            )
+        )
+    request_mix = dict(evidence.get("request_mix") or {})
+    for label, category_title, change in (
+        ("batch", "Review batch usage", "Use bounded per-partition batches only and move cross-partition coordination into the service where appropriate."),
+        ("lwt", "Review LWT contention", "Identify contended keys and remove LWTs only after semantics are reviewed."),
+        ("range_scan", "Review range-scan workload", "Bound scans by partition and clustering ranges with explicit paging."),
+    ):
+        count = request_mix.get(label, 0)
+        if count:
+            cards.append(
+                _scylladb_remediation_card(
+                    "clients",
+                    category_title,
+                    "medium",
+                    (f"Bounded slow-log request mix included {count} row(s) with {label} shape.",),
+                    change,
+                    "Changing request shape can alter correctness, latency, and coordinator fan-out.",
+                    "Service owner",
+                )
+            )
+    for name, value in sorted(dict(evidence.get("overload_metrics") or {}).items()):
+        cards.append(
+            _scylladb_remediation_card(
+                "clients",
+                f"Review {name} counter",
+                "medium",
+                (f"system.metrics reported {name}={value:g}.",),
+                "Correlate retries, timeouts, back-pressure, and workload sources before changing client or server settings.",
+                "Timeout/retry changes can hide failures or amplify load during incidents.",
+                "Service owner",
+            )
+        )
+    return cards
+
+
+def _scylladb_remediation_cards(
+    evidence: Mapping[str, Any],
+    evidence_errors: list[str],
+) -> list[ScyllaRemediationCard]:
+    cards: list[ScyllaRemediationCard] = []
+    cards.extend(_scylladb_remediation_data_model_cards(list(evidence.get("data_model_advice") or [])))
+    cards.extend(_scylladb_remediation_query_cards(list(evidence.get("slow_query_aggregates") or []), list(evidence.get("selected_columns") or [])))
+    cards.extend(_scylladb_remediation_compaction_cards(dict(evidence.get("compaction") or {})))
+    cards.extend(_scylladb_remediation_tombstone_cards(dict(evidence.get("compaction") or {})))
+    cards.extend(_scylladb_remediation_repair_cards(dict(evidence.get("compaction") or {})))
+    cards.extend(_scylladb_remediation_topology_cards(dict(evidence.get("topology") or {})))
+    cards.extend(_scylladb_remediation_shard_cards(dict(evidence.get("resource") or {})))
+    cards.extend(_scylladb_remediation_memory_cards(dict(evidence.get("resource") or {})))
+    cards.extend(_scylladb_remediation_storage_cards(dict(evidence.get("resource") or {})))
+    cards.extend(_scylladb_remediation_client_cards(dict(evidence.get("workload") or {})))
+    return sorted(
+        cards,
+        key=lambda item: (_SCYLLA_REMEDIATION_CATEGORIES.index(item.category), item.title, item.id),
+    )
+
+
+def _scylladb_remediation_slow_queries(
+    namespace: str,
+    pod_name: str,
+    *,
+    container: Optional[str],
+) -> tuple[list[ScyllaSlowQueryAggregate], list[str]]:
+    return _scylladb_slow_evidence(namespace, pod_name, container=container)
+
+
+def _scylladb_remediation_data_model(
+    namespace: str,
+    pod_name: str,
+    keyspace: str,
+    aggregates: list[ScyllaSlowQueryAggregate],
+    *,
+    container: Optional[str],
+    errors: list[str],
+) -> dict[str, Any]:
+    """Correlate the existing bounded schema/large/nodetool data-model evidence."""
+    if not keyspace:
+        errors.append("data-model evidence unavailable: keyspace was not selected; no keyspace-wide scan was inferred.")
+        return {"tables": [], "large_evidence": {}, "advice": []}
+    try:
+        snapshot, schema_errors = _scylladb_schema_snapshot(
+            namespace,
+            pod_name,
+            keyspace,
+            None,
+            container=container,
+        )
+        errors.extend(f"data-model {error}" for error in schema_errors)
+        large_evidence, large_errors = _scylladb_large_evidence(
+            namespace,
+            pod_name,
+            keyspace,
+            None,
+            container=container,
+        )
+        errors.extend(f"data-model {error}" for error in large_errors)
+        tablestats: list[dict[str, str]] = []
+        try:
+            tablestats_output = _run_nodetool(
+                namespace,
+                pod_name,
+                ["nodetool", "tablestats"],
+                container,
+                timeout_seconds=60,
+            )
+            tablestats = _scylladb_tablestats(tablestats_output)
+            if not tablestats:
+                errors.append("data-model: nodetool tablestats returned no parseable table block.")
+        except Exception as exc:
+            errors.append(f"data-model: nodetool tablestats unavailable: {_scylladb_redacted_text(exc, 200)}")
+
+        try:
+            keyspace_rows, _ = _run_cql_template(
+                namespace,
+                pod_name,
+                "scylladb_schema_keyspace.v1",
+                {"keyspace": keyspace},
+                container=container,
+                operation="scylladb_replication_metadata_read",
+            )
+            replication = keyspace_rows[0].get("replication") if keyspace_rows else None
+        except Exception as exc:
+            replication = None
+            errors.append(f"data-model: keyspace replication metadata unavailable: {_scylladb_redacted_text(exc, 200)}")
+
+        table_rows = [
+            (name, row)
+            for name, row in snapshot["tables"].items()
+            if str(row.get("keyspace_name", "")) == keyspace
+        ]
+        ordered = sorted(
+            table_rows,
+            key=lambda item: (
+                -sum(
+                    aggregate.total_duration_ms
+                    for aggregate in aggregates
+                    if aggregate.keyspace == keyspace and aggregate.table == item[0]
+                ),
+                item[0],
+            ),
+        )
+        histogram_targets = {name for name, _row in ordered[:_SCYLLA_HISTOGRAM_TABLES]}
+        advice: list[ScyllaDataModelAdvice] = []
+        columns: list[dict[str, Any]] = []
+        for table_name, table_row in ordered:
+            table_columns = _scylladb_table_columns(snapshot["columns"], keyspace, table_name)
+            columns.extend(table_columns)
+            indexes = [
+                row
+                for row in snapshot["indexes"]
+                if str(row.get("keyspace_name", "")) == keyspace and str(row.get("table_name", "")) == table_name
+            ]
+            views = [
+                row
+                for row in snapshot["views"]
+                if str(row.get("keyspace_name", "")) == keyspace and str(row.get("base_table_name", "")) == table_name
+            ]
+            table_large = {
+                name: [
+                    row
+                    for row in rows
+                    if str(row.get("table_name", "")) == table_name
+                ]
+                for name, rows in large_evidence.items()
+            }
+            histogram: list[dict[str, float | str]] = []
+            if table_name in histogram_targets:
+                try:
+                    histogram_output = _run_nodetool(
+                        namespace,
+                        pod_name,
+                        ["nodetool", "tablehistograms", f"{keyspace}.{table_name}"],
+                        container,
+                        timeout_seconds=60,
+                    )
+                    histogram = _parse_nodetool_histogram(histogram_output)
+                except Exception as exc:
+                    errors.append(
+                        f"data-model: nodetool tablehistograms {keyspace}.{table_name} unavailable: "
+                        f"{_scylladb_redacted_text(exc, 200)}"
+                    )
+            advice.extend(
+                _scylladb_data_model_recommendations(
+                    keyspace,
+                    table_name,
+                    table_row=table_row,
+                    columns=table_columns,
+                    indexes=indexes,
+                    views=views,
+                    large_evidence=table_large,
+                    histogram=histogram,
+                    tablestats=_scylladb_matching_tablestats(tablestats, keyspace, table_name),
+                    aggregates=aggregates,
+                    replication=replication,
+                )
+            )
+        selected_columns = [
+            row
+            for aggregate in aggregates
+            if aggregate.keyspace == keyspace
+            for row in _scylladb_table_columns(snapshot["columns"], keyspace, aggregate.table)
+        ]
+        return {
+            "tables": ordered,
+            "large_evidence": large_evidence,
+            "tablestats": tablestats,
+            "advice": advice,
+            "columns": selected_columns,
+            "replication": replication,
+        }
+    except Exception as exc:
+        errors.append(f"data-model evidence unavailable: {_scylladb_redacted_text(exc, 240)}")
+        return {"tables": [], "large_evidence": {}, "advice": [], "columns": []}
+
+
+def _scylladb_remediation_compaction(
+    namespace: str,
+    pod_name: str,
+    keyspace: str,
+    table: str,
+    *,
+    container: Optional[str],
+    errors: list[str],
+) -> dict[str, Any]:
+    label = f"{namespace}/{pod_name}"
+    result: dict[str, Any] = {"tablestats": {}, "repair_lines": [], "snapshot_rows": []}
+    try:
+        compstats_output = _scylladb_collect_command_evidence(
+            namespace,
+            pod_name,
+            ["nodetool", "compactionstats", "-H"],
+            container=container,
+            label=label,
+            errors=errors,
+        )
+        active, pending = _scylladb_parse_compactionstats(compstats_output)
+        result["active_compactions"] = active
+        result["pending_compactions"] = pending
+        result["compactionstats_rows"] = _scylladb_evidence_rows(compstats_output, 20)
+    except Exception as exc:
+        errors.append(f"{label}: compaction evidence unavailable: {_scylladb_redacted_text(exc, 200)}")
+    try:
+        throughput_output = _scylladb_collect_command_evidence(
+            namespace,
+            pod_name,
+            ["nodetool", "getcompactionthroughput"],
+            container=container,
+            label=label,
+            errors=errors,
+        )
+        result["compaction_throughput"] = _scylladb_number(throughput_output.strip())
+    except Exception as exc:
+        errors.append(f"{label}: compaction throughput unavailable: {_scylladb_redacted_text(exc, 200)}")
+    try:
+        history_rows, _ = _run_cql_template(
+            namespace,
+            pod_name,
+            "scylladb_compaction_history.v1",
+            container=container,
+            operation="scylladb_compaction_history_read",
+        )
+        result["history_rows"] = history_rows[:20]
+        result["history_ratios"] = [
+            _scylladb_number(row.get("bytes_in")) / _scylladb_number(row.get("bytes_out"))
+            for row in history_rows[:20]
+            if _scylladb_number(row.get("bytes_out")) and _scylladb_number(row.get("bytes_in")) is not None
+        ]
+    except Exception as exc:
+        errors.append(f"{label}: system.compaction_history unavailable: {_scylladb_redacted_text(exc, 200)}")
+    repair_lines, repair_errors = _scylladb_repair_evidence(namespace, container)
+    result["repair_lines"] = repair_lines
+    errors.extend(f"{label}: {error}" for error in repair_errors)
+    try:
+        snapshot_output = _scylladb_collect_command_evidence(
+            namespace,
+            pod_name,
+            ["nodetool", "listsnapshots"],
+            container=container,
+            label=label,
+            errors=errors,
+        )
+        snapshot_rows = _scylladb_parse_snapshots(snapshot_output)
+        result["snapshot_rows"] = snapshot_rows
+        result["forgotten_snapshots"] = [
+            row for row in snapshot_rows if not row["created_at"] and row["size"] not in {"0", "0B"}
+        ]
+    except Exception as exc:
+        errors.append(f"{label}: snapshot evidence unavailable: {_scylladb_redacted_text(exc, 200)}")
+    if keyspace and table:
+        try:
+            tablestats_output = _scylladb_collect_command_evidence(
+                namespace,
+                pod_name,
+                ["nodetool", "tablestats", f"{keyspace}.{table}"],
+                container=container,
+                label=label,
+                errors=errors,
+            )
+            result["tablestats"] = _scylladb_parse_tablestats(tablestats_output, keyspace, table)
+        except Exception as exc:
+            errors.append(f"{label}: tablestats unavailable: {_scylladb_redacted_text(exc, 200)}")
+        try:
+            table_rows, _ = _run_cql_template(
+                namespace,
+                pod_name,
+                "scylladb_table_options.v1",
+                {"keyspace": keyspace, "table": table},
+                container=container,
+                operation="scylladb_table_metadata_read",
+            )
+            table_metadata = table_rows[0] if table_rows else {}
+            result["table_options"] = table_metadata
+            result["gc_grace_seconds"] = _scylladb_option_value(table_metadata.get("options"), "gc_grace_seconds")
+            result["compaction_strategy"] = _scylladb_option_value(table_metadata.get("compaction"), "class")
+        except Exception as exc:
+            errors.append(f"{label}: table options unavailable: {_scylladb_redacted_text(exc, 200)}")
+    return result
+
+
+def _scylladb_remediation_resource(
+    pod_item: Any,
+    namespace: str,
+    pod_name: str,
+    keyspace: str,
+    table: str,
+    include_partition_sampling: bool,
+    *,
+    v1: Any,
+    container: Optional[str],
+    errors: list[str],
+) -> dict[str, Any]:
+    label = f"{namespace}/{pod_name}"
+    tuning_lines, tuning_evidence = _scylladb_container_tuning(pod_item)
+    disk_lines, disk_errors = _scylladb_disk_evidence(
+        pod_item,
+        v1,
+        namespace,
+        pod_name,
+        container=container,
+    )
+    errors.extend(f"{label}: {error}" for error in disk_errors)
+    disk_rows: list[dict[str, Any]] = []
+    for line in disk_lines:
+        if not line.startswith("- Disk "):
+            continue
+        mount_match = re.search(r"- Disk ([^:]+):", line)
+        percent_match = re.search(r"(?i)used_percent=([\d.]+)", line)
+        if mount_match and percent_match:
+            disk_rows.append({"mount": mount_match.group(1), "used_percent": percent_match.group(1)})
+    try:
+        info_output = _scylladb_collect_command_evidence(
+            namespace,
+            pod_name,
+            ["nodetool", "info"],
+            container=container,
+            label=label,
+            errors=errors,
+        )
+        info_evidence = _scylladb_evidence_rows(info_output, 12)
+    except Exception as exc:
+        info_evidence = []
+        errors.append(f"{label}: nodetool info unavailable: {_scylladb_redacted_text(exc, 200)}")
+    templates = {
+        "memory": "scylladb_memory.v1",
+        "io_queue": "scylladb_io_queue.v1",
+        "scheduler": "scylladb_scheduler_groups.v1",
+        "reactor": "scylladb_reactor_utilization.v1",
+        "cache": "scylladb_cache_stats.v1",
+    }
+    virtual: dict[str, list[dict[str, Any]]] = {}
+    for name, template_id in templates.items():
+        try:
+            virtual[name], _ = _run_cql_template(
+                namespace,
+                pod_name,
+                template_id,
+                container=container,
+                operation=f"scylladb_{name}_read",
+            )
+        except Exception as exc:
+            virtual[name] = []
+            errors.append(f"{label}: {name} virtual evidence unavailable: {_scylladb_redacted_text(exc, 200)}")
+    large_rows, large_errors = _scylladb_partition_rows(
+        namespace,
+        pod_name,
+        keyspace,
+        table,
+        container=container,
+    )
+    errors.extend(f"{label}: {error}" for error in large_errors)
+    partition_sample: list[dict[str, Any]] = []
+    if include_partition_sampling and keyspace and table:
+        try:
+            output = _run_nodetool(
+                namespace,
+                pod_name,
+                [
+                    "nodetool",
+                    "toppartitions",
+                    f"--duration={_SCYLLA_REMEDIATION_PARTITION_SECONDS * 1000}",
+                    keyspace,
+                    table,
+                ],
+                container,
+                timeout_seconds=_SCYLLA_REMEDIATION_PARTITION_SECONDS + 10,
+            )
+            partition_sample = _scylladb_evidence_rows(output, 20)
+            for row in partition_sample:
+                raw_key = row.pop("field_0", row.pop("partition", ""))
+                row["partition_key_hash"] = _scylladb_hash_partition_key(raw_key)
+        except Exception as exc:
+            errors.append(f"{label}: nodetool toppartitions unavailable: {_scylladb_redacted_text(exc, 200)}")
+    elif not include_partition_sampling:
+        errors.append(f"{label}: partition sampling was disabled by request; hot-partition sampling is unavailable.")
+    else:
+        errors.append(f"{label}: nodetool toppartitions was not requested; a validated keyspace.table target is required.")
+    hot_shards = [
+        row
+        for row in virtual["reactor"]
+        if any(
+            _scylladb_number(row.get(name)) is not None
+            and (_scylladb_number(row.get(name)) or 0) > _SCYLLA_REMEDIATION_REACTOR_PERCENT
+            for name in ("utilization", "cpu_utilization", "utilization_percent", "busy_percent", "value")
+        )
+    ]
+    scheduler_rows = virtual["scheduler"]
+    cache_hits = sum(_scylladb_number(row.get("hits")) or 0 for row in virtual["cache"])
+    cache_misses = sum(_scylladb_number(row.get("misses")) or 0 for row in virtual["cache"])
+    return {
+        "tuning_evidence": tuning_evidence,
+        "tuning_lines": tuning_lines,
+        "disk_rows": disk_rows,
+        "info_evidence": info_evidence,
+        "virtual": virtual,
+        "large_rows": large_rows,
+        "partition_sample": partition_sample,
+        "partition_duration_seconds": _SCYLLA_REMEDIATION_PARTITION_SECONDS if partition_sample else None,
+        "hot_reactor_shards": hot_shards,
+        "scheduler_quota_violations": scheduler_rows,
+        "allocation_failure_rows": [
+            row
+            for row in virtual["memory"]
+            if any(str(row.get(name, "")).lower() not in {"", "0", "false"} for name in ("allocation_failure", "alloc_fail"))
+        ],
+        "cache_hits": cache_hits,
+        "cache_misses": cache_misses,
+    }
+
+
+def _scylladb_remediation_topology(
+    namespace: str,
+    pod_name: str,
+    *,
+    v1: Any,
+    container: Optional[str],
+    errors: list[str],
+) -> dict[str, Any]:
+    label = f"{namespace}/{pod_name}"
+    outputs: dict[str, str] = {}
+    for command in ("status", "describecluster", "gossipinfo", "statusgossip", "statusbinary", "netstats"):
+        try:
+            outputs[command] = _run_nodetool(
+                namespace,
+                pod_name,
+                ["nodetool", command],
+                container,
+                timeout_seconds=60,
+            )
+        except Exception as exc:
+            errors.append(f"{label}: nodetool {command} unavailable: {_scylladb_redacted_text(exc, 200)}")
+    local = _scylladb_local_topology_metadata(namespace, pod_name, container=container)
+    if local.get("error"):
+        errors.append(f"{label}: system.local topology metadata unavailable: {local['error']}")
+    peer_rows: list[dict[str, Any]] = []
+    for template_id, source in (("scylladb_peers.v1", "system.peers"), ("scylladb_peers_v2.v1", "system.peers_v2")):
+        try:
+            rows, _ = _run_cql_template(
+                namespace,
+                pod_name,
+                template_id,
+                container=container,
+                operation="scylladb_peer_metadata_read",
+                request_timeout=60,
+            )
+            peer_rows.extend(rows)
+            if not rows:
+                errors.append(f"{label}: {source} returned no peer rows.")
+        except Exception as exc:
+            errors.append(f"{label}: {source} unavailable: {_scylladb_redacted_text(exc, 200)}")
+    try:
+        keyspace_rows, _ = _run_cql_template(
+            namespace,
+            pod_name,
+            "scylladb_keyspaces.v1",
+            container=container,
+            operation="scylladb_replication_metadata_read",
+            request_timeout=60,
+        )
+    except Exception as exc:
+        keyspace_rows = []
+        errors.append(f"{label}: system_schema.keyspaces unavailable: {_scylladb_redacted_text(exc, 200)}")
+    nodes = _scylladb_status_nodes(outputs.get("status", ""))
+    stale_gossip = _scylladb_gossip_staleness(outputs.get("gossipinfo", ""), datetime.now(timezone.utc))
+    schema_versions = _scylladb_schema_versions(outputs.get("describecluster", ""), [local, *peer_rows])
+    try:
+        namespaces = {str(item.metadata.namespace) for item in _scylladb_pod_candidates(v1, None, None, None)}
+        operator_resources, operator_errors = _scylladb_operator_topology(v1, namespace, namespaces)
+        errors.extend(operator_errors)
+    except Exception as exc:
+        operator_resources = []
+        errors.append(f"{label}: ScyllaCluster CRD access unavailable: {_scylladb_redacted_text(exc, 160)}")
+    return {
+        "nodes": nodes,
+        "schema_versions": sorted(schema_versions),
+        "stale_gossip": stale_gossip,
+        "replication_risks": _scylladb_replication_risks(nodes, keyspace_rows),
+        "netstats": _scylladb_netstats_summary(outputs.get("netstats", "")),
+        "local": local,
+        "peer_rows": peer_rows,
+        "keyspace_rows": keyspace_rows,
+        "operator_resources": operator_resources,
+    }
+
+
+def _scylladb_remediation_workload(
+    namespace: str,
+    pod_name: str,
+    *,
+    container: Optional[str],
+    errors: list[str],
+) -> dict[str, Any]:
+    label = f"{namespace}/{pod_name}"
+    client_rows: list[dict[str, Any]] = []
+    metric_rows: list[dict[str, Any]] = []
+    slow_rows: list[dict[str, Any]] = []
+    try:
+        client_rows, _ = _run_cql_template(
+            namespace,
+            pod_name,
+            "scylladb_clients.v1",
+            container=container,
+            operation="scylladb_clients_read",
+            request_timeout=60,
+        )
+    except Exception as exc:
+        errors.append(f"{label}: system.clients unavailable: {_scylladb_redacted_text(exc, 200)}")
+    try:
+        metric_rows, _ = _run_cql_template(
+            namespace,
+            pod_name,
+            "scylladb_workload_metrics.v1",
+            container=container,
+            operation="scylladb_metrics_read",
+            request_timeout=60,
+        )
+    except Exception as exc:
+        errors.append(f"{label}: selected system.metrics unavailable: {_scylladb_redacted_text(exc, 200)}")
+    try:
+        slow_rows, _ = _run_cql_template(
+            namespace,
+            pod_name,
+            "scylladb_node_slow_log.v1",
+            {"limit": _SCYLLA_TRACE_ROW_LIMIT},
+            container=container,
+            operation="scylladb_slow_log_read",
+            request_timeout=60,
+        )
+    except Exception as exc:
+        errors.append(f"{label}: system_traces.node_slow_log unavailable: {_scylladb_redacted_text(exc, 200)}")
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=60)
+    selected_rows = [
+        row
+        for row in slow_rows
+        if _scylladb_timestamp(row.get("started_at")) is None
+        or (_scylladb_timestamp(row.get("started_at")) or cutoff) >= cutoff
+    ]
+    summaries = _scylladb_client_summaries(client_rows)
+    metrics = _scylladb_metrics_map(metric_rows)
+    return {
+        "client_rows": client_rows,
+        "client_summaries": summaries,
+        "metrics": metrics,
+        "overload_metrics": {
+            name: value
+            for name, value in metrics.items()
+            if any(token in name.lower() for token in ("timeout", "unavailable", "blocked", "shed", "overload"))
+            and value > 0
+        },
+        "slow_rows": slow_rows,
+        "request_mix": _scylladb_request_mix(selected_rows),
+    }
+
+
+
 def get_scylladb_workload_report(
     namespace: Optional[str] = None,
     pod: Optional[str] = None,
@@ -4165,5 +5270,189 @@ def get_scylladb_workload_report(
             "pod": pod,
             "minutes": minutes,
             "pods_examined": len(pods),
+        },
+    )
+
+
+def get_scylladb_remediation_recommendations(
+    namespace: str,
+    pod: str,
+    keyspace: Optional[str] = None,
+    include_partition_sampling: bool = True,
+    output_mode: str = "human",
+) -> str:
+    """Correlate existing ScyllaDB diagnostics into advisory remediation cards."""
+    tool = "get_scylladb_remediation_recommendations"
+    mode = "human"
+    try:
+        mode = _scylladb_output_mode(output_mode)
+        if not str(namespace or "").strip() or not str(pod or "").strip():
+            raise ValueError("namespace and pod are required for ScyllaDB remediation correlation.")
+        if keyspace:
+            keyspace = _validate_scylladb_identifier(keyspace, "keyspace")
+        from .tools import _load_kubernetes_client
+
+        v1 = _load_kubernetes_client()
+        pods = _scylladb_pod_candidates(v1, str(namespace), str(pod), None)
+    except Exception as exc:
+        return _scylladb_tool_error(
+            tool,
+            f"Error preparing ScyllaDB remediation recommendations: {exc}",
+            mode,
+        )
+    if not pods:
+        return _scylladb_tool_error(
+            tool,
+            "No matching ScyllaDB database node pod was found. Use find_database_pods with 'scylladb' to confirm labels.",
+            mode,
+        )
+
+    pod_item = pods[0]
+    target_namespace = str(getattr(getattr(pod_item, "metadata", None), "namespace", "") or namespace)
+    target_pod = str(getattr(getattr(pod_item, "metadata", None), "name", "") or pod)
+    label = f"{target_namespace}/{target_pod}"
+    errors: list[str] = []
+    evidence: dict[str, Any] = {"selected_pod": label, "partition_sampling_requested": bool(include_partition_sampling)}
+    data_model: dict[str, Any] = {"tables": [], "large_evidence": {}, "advice": [], "columns": []}
+    compaction: dict[str, Any] = {}
+    resource: dict[str, Any] = {}
+    topology: dict[str, Any] = {}
+    workload: dict[str, Any] = {}
+    try:
+        aggregates, slow_errors = _scylladb_remediation_slow_queries(
+            target_namespace,
+            target_pod,
+            container=None,
+        )
+        errors.extend(f"{label}: {error}" for error in slow_errors)
+        data_model = _scylladb_remediation_data_model(
+            target_namespace,
+            target_pod,
+            keyspace or "",
+            aggregates,
+            container=None,
+            errors=errors,
+        )
+        sample_keyspace = keyspace or (aggregates[0].keyspace if aggregates else "")
+        sample_table = ""
+        if sample_keyspace:
+            sample_table = next(
+                (
+                    aggregate.table
+                    for aggregate in aggregates
+                    if aggregate.keyspace == sample_keyspace and aggregate.table
+                ),
+                "",
+            )
+        compaction = _scylladb_remediation_compaction(
+            target_namespace,
+            target_pod,
+            sample_keyspace,
+            sample_table,
+            container=None,
+            errors=errors,
+        )
+        resource = _scylladb_remediation_resource(
+            pod_item,
+            target_namespace,
+            target_pod,
+            sample_keyspace,
+            sample_table,
+            include_partition_sampling,
+            v1=v1,
+            container=None,
+            errors=errors,
+        )
+        topology = _scylladb_remediation_topology(
+            target_namespace,
+            target_pod,
+            v1=v1,
+            container=None,
+            errors=errors,
+        )
+        workload = _scylladb_remediation_workload(
+            target_namespace,
+            target_pod,
+            container=None,
+            errors=errors,
+        )
+        evidence.update(
+            {
+                "slow_query_aggregates": aggregates,
+                "data_model": data_model,
+                "data_model_advice": data_model.get("advice", []),
+                "selected_columns": data_model.get("columns", []),
+                "compaction": compaction,
+                "resource": resource,
+                "topology": topology,
+                "workload": workload,
+            }
+        )
+        cards = _scylladb_remediation_cards(evidence, errors)
+    except Exception as exc:
+        errors.append(f"{label}: remediation correlation failed: {_scylladb_redacted_text(exc, 320)}")
+        cards = []
+
+    section = [
+        f"### Target: {label}",
+        "- Evidence sources: existing bounded ScyllaDB slow-query, schema/data-model, large-partition, compaction/repair, "
+        "resource/shard, topology, and workload collectors. No new registry entry was added.",
+        "- Sampling boundary: all evidence is node-local unless explicitly confirmed elsewhere.",
+    ]
+    if keyspace:
+        section.append(f"- Selected keyspace: {keyspace}.")
+    section.append(
+        f"- Partition sampling: "
+        + ("enabled" if include_partition_sampling else "disabled by request")
+        + (f"; duration={resource.get('partition_duration_seconds')}s on one node." if resource.get("partition_duration_seconds") else "; no sample was taken.")
+    )
+    section.extend(
+        [
+            "- Credential hygiene: usernames are hashed, client addresses are not selected, partition keys are hashed or omitted, "
+            "and no credentials are placed on argv.",
+            "- Advisory boundary: the agent never executes operator commands, changes clients, settings, resources, topology, "
+            "compaction, or repair tasks.",
+            "",
+            "### Evidence-linked advisory recommendations",
+        ]
+    )
+    if cards:
+        for card in cards:
+            section.extend(card.render())
+    else:
+        section.append("- No threshold-crossing recommendation was supported by readable evidence.")
+    section.extend(
+        [
+            "",
+            "### Evidence gaps",
+        ]
+    )
+    if errors:
+        section.extend(f"- {_scylladb_redacted_text(error, 320)}" for error in errors)
+    else:
+        section.append("- No evidence-gap error was returned by the available sources.")
+    section.extend(
+        [
+            "",
+            "Every recommendation is advisory and requires the listed approver. No change was applied.",
+        ]
+    )
+    report = [
+        "ScyllaDB remediation recommendations (advisory only):",
+        "",
+        *section,
+    ]
+    return _scylladb_tool_output(
+        tool,
+        "\n".join(report),
+        mode,
+        metadata={
+            "namespace": str(namespace),
+            "pod": str(pod),
+            "keyspace": keyspace,
+            "include_partition_sampling": bool(include_partition_sampling),
+            "selected_pod": label,
+            "recommendations": len(cards),
+            "evidence_gaps": len(errors),
         },
     )
