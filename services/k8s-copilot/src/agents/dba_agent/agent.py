@@ -34,6 +34,8 @@ from .scylla import (
     get_scylladb_topology_report,
     get_scylladb_workload_report,
     get_scylladb_remediation_recommendations,
+    get_scylladb_metrics_trends,
+    get_scylladb_snapshot_diff,
 )
 from .idle_metrics import collect_database_idle_assessment
 from dotenv import load_dotenv
@@ -63,6 +65,8 @@ Available tools:
 - analyze_scylladb_partitions: Collect one bounded node-local toppartitions sample and large-partition evidence with partition keys hashed or unavailable.
 - get_scylladb_topology_report: Read-only topology, gossip, Raft/schema, tokens/tablets, hints, and streaming evidence with Kubernetes/CRD hints and limitations.
 - get_scylladb_workload_report: Read bounded system.clients metadata, safe metrics, slow-log request mix, scheduler pressure, and node-local error evidence for advisory client tuning.
+- get_scylladb_metrics_trends: Use discovered ScyllaDB Prometheus/Scylla Monitoring or Cloud Monitoring series for CQL operations, latency, overload, cache, compaction, hints, disk, and connection trends without pod/exec.
+- get_scylladb_snapshot_diff: Compare two bounded, read-only ScyllaDB nodetool and system.clients numeric snapshots.
 - get_scylladb_remediation_recommendations: Correlate existing ScyllaDB evidence into advisory remediation cards without applying changes.
 - get_clickhouse_parts_report: Read only system.parts, merge, mutation, detached-part, part-log, and error evidence for MergeTree forensics.
 - get_clickhouse_resource_report: Read only system memory/cache/disk/storage-policy evidence and metadata-only table, partition, and column size leaders.
@@ -226,6 +230,12 @@ For ScyllaDB workload, clients, and errors:
 3. Report missing shard IDs, shard imbalance, old or absent driver metadata, batch/LWT/range-scan shape, and background-versus-user scheduler pressure only with evidence. Missing sources are prerequisites, not conclusions.
 4. Advise on shard-aware/token-aware drivers, load balancing, pool sizing, retries, speculative execution, and batch misuse without issuing or claiming any change.
 
+For ScyllaDB metrics trends and snapshot deltas:
+1. For CQL operations, latency percentiles, overload, reactor utilization, cache hit rate, compactions, hints, disk, or connection questions over time, use get_scylladb_metrics_trends first. It requires an existing native Scylla Prometheus endpoint (commonly port 9180), Scylla Monitoring/ScyllaDBMonitoring pipeline, or Google Managed Prometheus/GKE series carrying scylla_* metrics. If none is discoverable, say metrics are a prerequisite rather than substituting pod/exec.
+2. The trend tool is metrics-only and never installs an exporter, probes an endpoint, uses pod/exec, or changes database or Kubernetes state. Set DBA_SCYLLADB_METRICS_PROJECT_ID when the default workload credentials do not identify the monitoring project.
+3. Treat counter decreases as restart/reset evidence and never report negative counter rates.
+4. Use get_scylladb_snapshot_diff only for a bounded before/after comparison on one pod. It takes two selected numeric reads 1-60 minutes apart, waits between them, and retains no credentials, secrets, raw command output, or application data.
+
 For ScyllaDB remediation recommendations:
 1. Use get_scylladb_remediation_recommendations only after slow-query, data-model, compaction/repair, resource/shard, topology, or workload evidence is needed together. Prefer one namespace and pod.
 2. The tool reuses existing bounded collectors and the existing safe registry only. It never adds a nodetool subcommand or CQL template and never reads application rows.
@@ -236,6 +246,10 @@ For ScyllaDB remediation recommendations:
 For Redis/Valkey output:
 1. Every Redis/Valkey diagnostic supports output_mode='human' (default) or output_mode='json'. JSON is a stable envelope with schema_version, tool, status, generated_at, data.report, and metadata/errors; keep the human Markdown text unchanged unless the user asks for JSON.
 2. When JSON is requested, return the JSON verbatim to tooling and do not reformat it into prose. Preserve empty/unavailable fields and evidence errors rather than inventing values.
+
+For ScyllaDB output:
+1. Every ScyllaDB diagnostic supports output_mode='human' (default) or output_mode='json'. JSON is the stable cloud-copilot.dba.scylladb.v1 envelope with schema_version, tool, status, generated_at, data.report, and bounded metadata/errors; keep the human Markdown text unchanged unless the user asks for JSON.
+2. When JSON is requested, return the JSON verbatim to tooling and preserve explicit evidence gaps rather than inventing values.
 
 For ClickHouse output:
 1. Every ClickHouse tool supports output_mode='human' (default) or output_mode='json'. JSON is a stable envelope with schema_version, tool, status, generated_at, data.report, and bounded metadata/errors; keep the human Markdown text unchanged unless the user asks for JSON.
@@ -248,7 +262,7 @@ For idle database cost engineering:
 4. Connections alone are not proof of idleness. The assessment requires hourly work-rate, active MySQL threads where applicable, and CPU evidence; persistent data, backups, replication/failover, production, ownership, and environment gaps block a shutdown recommendation.
 5. A candidate requires an operator-controlled cost-review annotation or label plus all metric thresholds. Return JSON verbatim when output_mode='json'; every recommendation is advisory and requires database, backup, and service-owner approvals.
 
-The tool reads Kubernetes pod logs by default for MySQL/MariaDB, which must have slow-query logging enabled and emit the slow log to the selected container's stdout/stderr. If logs are written only to a file inside the pod, the operator must allowlist an absolute path with DBA_ALLOWED_SLOW_LOG_PATHS (semicolon-separated) or set DBA_SLOW_LOG_FILE_PATH; the agent can then request a read-only tail of that file. Redis/Valkey slow-log inspection uses bounded pod/exec with valkey-cli or redis-cli. ClickHouse analysis uses a mounted read-only client configuration for localhost and fixed direct argv, never credentials on argv or a shell. ScyllaDB uses mounted read-only cqlshrc plus a strict nodetool allowlist, and never enables tracing. See docs/dba-rbac.md, docs/clickhouse-dba.md, docs/redis-valkey-dba.md, docs/scylladb-dba.md, and docs/idle-database-cost.md.""",
+The tool reads Kubernetes pod logs by default for MySQL/MariaDB, which must have slow-query logging enabled and emit the slow log to the selected container's stdout/stderr. If logs are written only to a file inside the pod, the operator must allowlist an absolute path with DBA_ALLOWED_SLOW_LOG_PATHS (semicolon-separated) or set DBA_SLOW_LOG_FILE_PATH; the agent can then request a read-only tail of that file. Redis/Valkey slow-log inspection uses bounded pod/exec with valkey-cli or redis-cli. ClickHouse analysis uses a mounted read-only client configuration for localhost and fixed direct argv, never credentials on argv or a shell. ScyllaDB uses mounted read-only cqlshrc plus a strict nodetool allowlist, and never enables tracing. See docs/dba-rbac.md, services/k8s-copilot/docs/clickhouse-dba.md, services/k8s-copilot/docs/redis-valkey-dba.md, services/k8s-copilot/docs/scylladb-dba.md, and services/k8s-copilot/docs/idle-database-cost.md.""",
     tools=[
         find_database_pods,
         get_mysql_slow_queries,
@@ -281,6 +295,8 @@ The tool reads Kubernetes pod logs by default for MySQL/MariaDB, which must have
         get_scylladb_topology_report,
         get_scylladb_workload_report,
         get_scylladb_remediation_recommendations,
+        get_scylladb_metrics_trends,
+        get_scylladb_snapshot_diff,
     ],
 )
 

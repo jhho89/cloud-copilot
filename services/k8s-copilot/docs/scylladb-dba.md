@@ -117,6 +117,16 @@ It summarizes connections by driver name/version, client type, connection stage,
 
 The report keeps recommendations advisory and evidence-linked: verify shard-aware/token-aware behavior, load balancing, pool sizing, retries, speculative execution, and batch use. It never issues a client change, changes Scylla settings, installs tooling, or claims any remediation was applied. Missing system tables, metrics, tracing data, RBAC, or nodetool evidence are stated as prerequisites.
 
+## Metrics trends and snapshot deltas
+
+`get_scylladb_metrics_trends(namespace=None, pod=None, hours=24, project_id=None, output_mode="human")` is metrics-only. It reads the generic Cloud Monitoring/Managed Prometheus reader and resolves stable logical aliases to existing metric types. It recognizes native Scylla Prometheus evidence from `prometheus.io/*` annotations or port 9180, matching ServiceMonitor selector evidence, Scylla Monitoring/`ScyllaDBMonitoring` metadata, and any already-federated, remote-written, or GMP pipeline that carries `scylla_*` series. It never installs tooling, probes a Prometheus endpoint, or falls back to pod/exec; if no source is found, it returns an operator prerequisite.
+
+Set `DBA_SCYLLADB_METRICS_PROJECT_ID` to identify a dedicated monitoring project. The tool then falls back to `DBA_DATABASE_METRICS_PROJECT_ID`, existing DBA service-specific project variables, `GOOGLE_CLOUD_PROJECT`/`GCP_PROJECT_ID`, and workload credentials. The window is bounded to 1-168 hours. The report includes CQL operation counters by type, read and write latency quantiles when `quantile` labels are present, timeout/unavailable/shed counters, reactor utilization, cache hit evidence, compaction counts, hints, disk-free aliases, and client connections. Counter decreases are counted as restart/reset evidence and never produce a negative rate.
+
+`get_scylladb_snapshot_diff(namespace, pod, interval_minutes=5, output_mode="human", container=None)` compares two bounded reads 1-60 minutes apart on one node. It reuses the read-only `nodetool info`, `compactionstats -H`, `netstats`, and `tablestats` forms, plus a bounded `system.clients` row count where available. The report includes reads/writes, SSTable count, live space, compactions, hints, latency, and connection deltas and rates. Cumulative read/write counter decreases are marked as restart/reset evidence rather than reported as negative rates.
+
+Both tools retain only selected numeric evidence. They do not persist credentials, secrets, application data, CQL, argv, or raw command output. JSON uses the stable `cloud-copilot.dba.scylladb.v1` envelope with `generated_at`, `tool`, `status`, `data.report`, bounded `metadata`, and secret-redacted `errors`.
+
 ## Remediation recommendations
 
 `get_scylladb_remediation_recommendations(namespace, pod, keyspace=None, include_partition_sampling=True, output_mode="human")` correlates the existing bounded evidence collectors on one database node. It is diagnostic-only and adds no CQL template or nodetool subcommand. It reuses the slow-query, schema/large-partition, compaction/repair, resource/shard, topology, and workload evidence paths; a missing source remains an explicit evidence gap rather than an assumption.
