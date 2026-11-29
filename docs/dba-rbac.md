@@ -22,11 +22,15 @@ rules:
   - apiGroups: [""]
     resources: ["pods/exec"]
     verbs: ["create", "get"]
-  # Optional: discovery of Altinity ClickHouseInstallations. Omit this rule
-  # when the agent should rely on pod labels alone; it reports denial instead
-  # of failing the pod discovery result.
+  # Optional: discovery of Altinity ClickHouseInstallations and ScyllaDB
+  # cluster CRDs. Omit the rule for a resource family when the agent should
+  # rely on pod metadata alone; it reports denial instead of failing pod
+  # discovery.
   - apiGroups: ["clickhouse.altinity.com"]
     resources: ["clickhouseinstallations"]
+    verbs: ["get", "list"]
+  - apiGroups: ["scylla.scylladb.com"]
+    resources: ["scyllaclusters", "scylladbclusters"]
     verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -44,7 +48,7 @@ roleRef:
   name: dba-copilot-readonly
 ```
 
-Do not grant `secrets`, `deployments`, `statefulsets`, pod deletion, pod patching, or database write access. Keep cluster-wide pod discovery disabled unless there is a documented need for it. The optional `clickhouseinstallations` rule is read-only and namespaced; do not grant create, patch, update, delete, or cluster scope.
+Do not grant `secrets`, `deployments`, `statefulsets`, pod deletion, pod patching, or database write access. Keep cluster-wide pod discovery disabled unless there is a documented need for it. The optional CRD rules are read-only and namespaced; do not grant create, patch, update, delete, or cluster scope. Scope the ScyllaDB rules to the namespaces that contain database nodes; do not grant access to Scylla Manager deployment namespaces unless the manager itself is intentionally in scope.
 
 Where your Kubernetes distribution enforces `resourceNames` for `pods/exec`, list the database pod names in the `pods/exec` rule and omit `list`/`watch` if discovery is handled externally. Verify the restriction in your environment because enforcement of resource names for connect subresources varies.
 
@@ -163,3 +167,17 @@ ClickHouse tools accept `output_mode='human'` (the default, preserving existing 
 Each recommendation states the measurement that triggered it, a suggested change, and the risk or trade-off, and explicitly says that no change was applied. Evidence gaps are labeled rather than filled with assumptions. Cluster evidence is shard-local, so one pod's report does not describe a multi-shard cluster; Kubernetes role labels remain hints. The tool may also read Sentinel views for topology context when Sentinel pods are selected or discovered.
 
 The report compares `INFO memory maxmemory` with the selected database container's Kubernetes memory limit when that limit is present, but it never changes a resource limit or Redis setting. Recommendations can include `SCAN` iteration, bounded collection reads, `UNLINK`, client pipelining, TTL review, eviction-policy trade-offs, defragmentation suitability, persistence/fork mitigation, replica-based backups, client ownership/backpressure, and cluster-health stabilization. All are advisory; the tool executes no remediation.
+
+## ScyllaDB foundation
+
+`find_database_pods` supports `scylladb` and `scylla`. It matches Scylla Operator, Helm/generic StatefulSet, and Bitnami-style pods by pod name, labels, container name, or image. It preserves `scylla/cluster`, `scylla/datacenter`, `scylla/rack`, rack ordinal, StatefulSet ordinal, and multi-DC owner hints. A `scylla-manager-agent` sidecar is reported separately; it is not a database node. Scylla Manager pods are also reported separately and remain outside database-node selection.
+
+Optional `scyllaclusters.scylla.scylladb.com` and `scylladbclusters.scylla.scylladb.com` access is get/list only. A denial or missing CRD is reported as an evidence limitation; it does not hide pod-level discovery.
+
+For CQL, set `DBA_SCYLLADB_CQLSHRC` to a validated absolute path only when the default `/etc/cqlsh/copilot_dba.cqlshrc` differs. That file must be a Kubernetes Secret-mounted, read-only `cqlshrc`. The agent connects only to localhost:9042 with fixed direct argv, `--no-color`, a bounded `--request-timeout`, and `-e <registered template>`. It never uses `-u`, `-p`, environment credentials, TLS flags, shell, stdin, a TTY, or user SQL. The CQL registry contains only `SELECT JSON` queries over system, system_schema, and Scylla system_traces/system virtual tables, and every template has a `LIMIT`; `ALLOW FILTERING` is never used.
+
+Only these nodetool forms are allowed: `status`, `info`, `describecluster`, `gossipinfo`, `statusgossip`, `statusbinary`, `version`, `tablestats`/`cfstats`, `tablehistograms`/`cfhistograms`, `proxyhistograms`, `compactionstats`, `compactionhistory`, `netstats`, `listsnapshots`, `viewbuildstatus`, `describering`, `getendpoints`, `getcompactionthroughput`, and `getstreamthroughput`. Flags and keyspace/table targets are validated per command. The binary is `nodetool`, with a fixed fallback to the Scylla binary's `nodetool` subcommand; there are no Java or `curl` probes. Every exec is direct argv, has no stdin/TTY, captures stderr, is bounded, and emits the same minimal audit event without commands, CQL, output, or credentials.
+
+The pod can expose an unauthenticated localhost Scylla REST API. This agent intentionally does not probe that API. Namespace-scoped and resource-scoped Kubernetes RBAC remains essential because pod/exec grants access to that localhost boundary.
+
+`get_scylladb_slow_queries` reads a bounded `system_traces.node_slow_log` sample and optional `sessions`/`events` metadata when the tables are readable. It reports slow-query logging prerequisites, threshold, trace probability, TTL, and `system_traces` replication factor where available. It never enables tracing or logging. It groups normalized, truncated statement shapes and reports duration percentiles, coordinator, keyspace/table, consistency, and shard only where the schema exposes them; it never echoes bound values or the trace `parameters` map. Read-only `proxyhistograms` and top-table `tablehistograms` evidence is always collected. Evidence is node-local; other nodes may coordinate different traffic.

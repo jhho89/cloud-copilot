@@ -1,0 +1,72 @@
+# ScyllaDB DBA foundation
+
+ScyllaDB support in the DBA agent is diagnostic-only. It provides discovery, a strict nodetool allowlist, a versioned CQL template registry, audit-only pod/exec logging, and node-local slow-query analysis. The agent does not enable tracing, change Scylla settings, run repairs or compactions, restart nodes, or alter Kubernetes resources.
+
+## Discovery
+
+`find_database_pods` supports `scylladb` and the `scylla` alias. It recognizes Operator, generic/Helm StatefulSet, and Bitnami-style deployments through pod name, labels, container name, or image text. The human output preserves:
+
+- `scylla/cluster`, `scylla/datacenter`, `scylla/rack`
+- rack ordinal when the operator exposes it
+- StatefulSet owner and StatefulSet ordinal
+- common `app.kubernetes.io/*` identity labels
+- the `scylla-manager-agent` sidecar, reported separately from the node
+
+The `scylla-manager-agent` sidecar and a Scylla Manager deployment are never selected as database nodes. Manager pods are reported as separate topology context only. Multi-DC ownership comes from Scylla and Kubernetes labels as hints; the server remains authoritative.
+
+The CRD lookup is optional and read-only. It may list `scyllaclusters.scylla.scylladb.com` and `scylladbclusters.scylla.scylladb.com` when RBAC permits it, including datacenter counts when present. A missing CRD or a 403 is an explicit evidence limitation rather than a discovery failure.
+
+## Kubernetes access
+
+Keep pod discovery and pod/exec namespaced. Do not grant Secrets, Deployments, StatefulSets, write access, pod patching, or pod deletion. If Scylla CRD context is useful, grant only `get` and `list` on those namespaced resources:
+
+```yaml
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create", "get"]
+  - apiGroups: ["scylla.scylladb.com"]
+    resources: ["scyllaclusters", "scylladbclusters"]
+    verbs: ["get", "list"]
+```
+
+Do not widen this role to the Scylla Manager namespace unless that component is explicitly in scope. Resource-scoped RBAC matters especially for ScyllaDB: a Scylla pod can expose an unauthenticated REST API on its localhost boundary, so anyone allowed to exec can reach APIs that the CQL role does not authorize. This tool does not probe that REST API.
+
+## Client and credentials
+
+CQL runs as `cqlsh localhost 9042 --cqlshrc <path> --no-color --request-timeout=<seconds> -e <registered template>`. The path defaults to `/etc/cqlsh/copilot_dba.cqlshrc`; set `DBA_SCYLLADB_CQLSHRC` only to another validated absolute path. Mount that file as a read-only Kubernetes Secret and configure the dedicated database user there.
+
+The agent never adds a username, password, token, TLS flag, connection string, shell, stdin, TTY, environment value, or user-supplied SQL to argv. Do not add TLS flags; let the mounted `cqlshrc` define the server-approved transport and authentication policy. Keep the mounted user read-only and do not grant application table access for the slow-query foundation.
+
+## Command safety
+
+`nodetool` is detected first, then `scylla nodetool`. There are no renamed-binary, Java, or `curl` probes. Every call is fixed direct argv through the shared pod/exec helper with stderr capture, no stdin/TTY, and a bounded timeout.
+
+Only these read-only commands are accepted:
+
+- `status`, `info`, `describecluster`
+- `gossipinfo`, `statusgossip`, `statusbinary`, `version`
+- `tablestats`/`cfstats` and `tablehistograms`/`cfhistograms`
+- `proxyhistograms`, `compactionstats`, `compactionhistory`
+- `netstats`, `listsnapshots`, `viewbuildstatus`
+- `describering`, `getendpoints`
+- `getcompactionthroughput`, `getstreamthroughput`
+
+Unknown subcommands are rejected by default. Unknown flags are rejected per command, and keyspace/table targets must be validated identifiers. Validation happens before binary detection and before exec.
+
+The CQL registry accepts no user statements. Templates are versioned, start with `SELECT JSON`, target only system, system_schema, or Scylla system/virtual system tables, and always have a bounded `LIMIT`. `ALLOW FILTERING`, `TRACING ON`, writes, DDL, and maintenance statements are not reachable. `limit` is clamped and `session_id` must be a UUID when those templates use parameters.
+
+## Slow-query analysis
+
+`get_scylladb_slow_queries(namespace=None, pod=None, minutes=60, min_duration_ms=500, limit=25, output_mode="human")` reads a bounded sample of `system_traces.node_slow_log`. When a session ID is present and the metadata tables are readable, it reads a small number of `sessions` and `events` rows for coordinator and shard context. It never enables tracing or slow-query logging.
+
+The report states whether readable `system.config` says slow-query logging is enabled, its configured threshold, trace probability, the `system_traces` replication factor, and the node_slow_log TTL. Missing configuration or tables are reported as prerequisites rather than inferred. When no matching rows are present in the bounded sample, the report distinguishes an empty sample from unavailable evidence.
+
+Statements are normalized and truncated to 320 characters: literals become `?`, numeric literals are removed, and the trace `parameters` map is never echoed. Aggregation includes run count, total duration, p50/p99/max duration, coordinator node, keyspace/table, consistency level, and shard when the source exposes them. It also reports range-scan-shaped rows and p99/p50 outliers.
+
+The tool always collects read-only `nodetool proxyhistograms` evidence and reads `nodetool tablehistograms` for up to three top tables by aggregate slow-query duration. This evidence is node-local. Other nodes may coordinate different traffic, so one node is not a cluster-wide latency conclusion.
+
+Use `output_mode="json"` for the stable `cloud-copilot.dba.scylladb.v1` envelope with `tool`, `status`, `generated_at`, `data.report`, and bounded metadata/errors. Errors are secret-redacted. The envelope does not contain CQL, argv, credentials, raw command output, or trace parameters.
