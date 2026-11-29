@@ -33,6 +33,7 @@ from .scylla import (
     analyze_scylladb_partitions,
     get_scylladb_topology_report,
     get_scylladb_workload_report,
+    get_scylladb_remediation_recommendations,
 )
 from .idle_metrics import collect_database_idle_assessment
 from dotenv import load_dotenv
@@ -62,6 +63,7 @@ Available tools:
 - analyze_scylladb_partitions: Collect one bounded node-local toppartitions sample and large-partition evidence with partition keys hashed or unavailable.
 - get_scylladb_topology_report: Read-only topology, gossip, Raft/schema, tokens/tablets, hints, and streaming evidence with Kubernetes/CRD hints and limitations.
 - get_scylladb_workload_report: Read bounded system.clients metadata, safe metrics, slow-log request mix, scheduler pressure, and node-local error evidence for advisory client tuning.
+- get_scylladb_remediation_recommendations: Correlate existing ScyllaDB evidence into advisory remediation cards without applying changes.
 - get_clickhouse_parts_report: Read only system.parts, merge, mutation, detached-part, part-log, and error evidence for MergeTree forensics.
 - get_clickhouse_resource_report: Read only system memory/cache/disk/storage-policy evidence and metadata-only table, partition, and column size leaders.
 - get_mysql_slow_queries: Read recent slow-query entries from database pod logs, or from an operator-allowlisted file via a read-only tail exec.
@@ -224,6 +226,13 @@ For ScyllaDB workload, clients, and errors:
 3. Report missing shard IDs, shard imbalance, old or absent driver metadata, batch/LWT/range-scan shape, and background-versus-user scheduler pressure only with evidence. Missing sources are prerequisites, not conclusions.
 4. Advise on shard-aware/token-aware drivers, load balancing, pool sizing, retries, speculative execution, and batch misuse without issuing or claiming any change.
 
+For ScyllaDB remediation recommendations:
+1. Use get_scylladb_remediation_recommendations only after slow-query, data-model, compaction/repair, resource/shard, topology, or workload evidence is needed together. Prefer one namespace and pod.
+2. The tool reuses existing bounded collectors and the existing safe registry only. It never adds a nodetool subcommand or CQL template and never reads application rows.
+3. Partition sampling is bounded to one node and the existing duration limit. Partition keys are hashed or omitted. Client addresses are not collected and usernames are hashed.
+4. Present each advisory card with stable id, category, triggering measurement, suggested change, risk/trade-off, required approver, and "No change was applied." Operator-runnable commands are text-only and labeled for operator execution; never run them.
+5. Missing permissions, virtual tables, traces, histograms, Manager views, or topology confirmation are evidence gaps, not assumptions. Treat one node as node-local until targeted runs cover other nodes.
+
 For Redis/Valkey output:
 1. Every Redis/Valkey diagnostic supports output_mode='human' (default) or output_mode='json'. JSON is a stable envelope with schema_version, tool, status, generated_at, data.report, and metadata/errors; keep the human Markdown text unchanged unless the user asks for JSON.
 2. When JSON is requested, return the JSON verbatim to tooling and do not reformat it into prose. Preserve empty/unavailable fields and evidence errors rather than inventing values.
@@ -271,6 +280,7 @@ The tool reads Kubernetes pod logs by default for MySQL/MariaDB, which must have
         analyze_scylladb_partitions,
         get_scylladb_topology_report,
         get_scylladb_workload_report,
+        get_scylladb_remediation_recommendations,
     ],
 )
 
