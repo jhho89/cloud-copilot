@@ -16,11 +16,15 @@ _SCYLLA_CONFIG_PATH = "/etc/cqlsh/copilot_dba.cqlshrc"
 _SCYLLA_MAX_MINUTES = 10_080
 _SCYLLA_MAX_LIMIT = 100
 _SCYLLA_TRACE_ROW_LIMIT = 500
+_SCYLLA_CLIENT_ROW_LIMIT = 1_000
+_SCYLLA_PEER_ROW_LIMIT = 1_000
 _SCYLLA_STATEMENT_TEXT_LIMIT = 320
 _SCYLLA_HISTOGRAM_TABLES = 3
 _SCYLLA_EVIDENCE_ROW_LIMIT = 200
 _SCYLLA_PARTITION_ROW_LIMIT = 50
 _SCYLLA_HASH_KEY_LIMIT = 16
+_SCYLLA_WORKLOAD_POD_LIMIT = 3
+_SCYLLA_GOSSIP_STALE_SECONDS = 900
 _SCYLLA_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?$")
 _SCYLLA_SECRET_TEXT_RE = re.compile(
     r"(?i)\b(password|passwd|secret|token|credential|authorization|api[_-]?key)\s*[:=]\s*[^,;\s]+"
@@ -99,6 +103,19 @@ class ScyllaDataModelAdvice:
             "  - No change was applied.",
         ]
 
+@dataclass
+class ScyllaClientSummary:
+    driver_name: str
+    driver_version: str
+    client_type: str
+    connection_stage: str
+    protocol_version: str
+    ssl_enabled: str
+    username_hash: str = ""
+    shard_ids: set[str] = field(default_factory=set)
+    missing_shard_ids: int = 0
+    connection_count: int = 0
+
 
 _SCYLLA_NODETOOL_SPECS: dict[str, dict[str, Any]] = {}
 
@@ -162,6 +179,10 @@ _SCYLLA_ALLOWED_CQL_TARGETS = {
     "system.scylla_scheduler_groups",
     "system.scylla_reactor_utilization",
     "system.scylla_cache_stats",
+    "system.clients",
+    "system.metrics",
+    "system.peers",
+    "system.peers_v2",
 }
 _SCYLLA_DATA_MODEL_ROW_LIMIT = 100
 
@@ -208,11 +229,27 @@ _register_cql_template(
 )
 _register_cql_template(
     ScyllaCQLTemplate(
+        "scylladb_local_topology.v1",
+        1,
+        "Read local identity, schema, and token topology metadata.",
+        "SELECT JSON key, cluster_name, datacenter, rack, release_version, host_id, listen_address, schema_version, tokens FROM system.local LIMIT 1",
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
         "scylladb_schema_table.v1",
         1,
         "Read one table's bounded schema metadata.",
         "SELECT JSON keyspace_name, table_name, options FROM system_schema.tables WHERE keyspace_name = {keyspace} AND table_name = {table} LIMIT 1",
         required_params=("keyspace", "table"),
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_peers.v1",
+        1,
+        "Read selected peer topology and schema metadata.",
+        "SELECT JSON peer, data_center, rack, release_version, host_id, schema_version FROM system.peers LIMIT 1000",
     )
 )
 _register_cql_template(
@@ -226,6 +263,14 @@ _register_cql_template(
 )
 _register_cql_template(
     ScyllaCQLTemplate(
+        "scylladb_peers_v2.v1",
+        1,
+        "Read selected peer topology and schema metadata from the newer peer table.",
+        "SELECT JSON peer, data_center, rack, release_version, host_id, schema_version FROM system.peers_v2 LIMIT 1000",
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
         "scylladb_schema_table_columns.v1",
         1,
         "Read one table's bounded column metadata.",
@@ -235,11 +280,27 @@ _register_cql_template(
 )
 _register_cql_template(
     ScyllaCQLTemplate(
+        "scylladb_keyspaces.v1",
+        1,
+        "Read bounded replication strategy metadata.",
+        "SELECT JSON keyspace_name, replication, durable_writes FROM system_schema.keyspaces LIMIT 100",
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
         "scylladb_schema_keyspace_columns.v1",
         1,
         "Read bounded column metadata for one keyspace.",
         "SELECT JSON keyspace_name, table_name, column_name, type, kind, position FROM system_schema.columns WHERE keyspace_name = {keyspace} LIMIT {limit}",
         required_params=("keyspace", "limit"),
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_clients.v1",
+        1,
+        "Read bounded client connection metadata without client addresses or usernames.",
+        "SELECT JSON client_type, connection_stage, driver_name, driver_version, protocol_version, shard_id, ssl_enabled, username FROM system.clients LIMIT 1000",
     )
 )
 _register_cql_template(
@@ -303,6 +364,14 @@ _register_cql_template(
         "Read a bounded large-cell diagnostic sample when available.",
         "SELECT JSON * FROM system.large_cells LIMIT {limit}",
         required_params=("limit",),
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_workload_metrics.v1",
+        1,
+        "Read selected coordinator error and overload counters from the metrics virtual table.",
+        "SELECT JSON metric_name, metric_type, metric_value FROM system.metrics WHERE metric_name IN ('timeouts', 'unavailables', 'read_timeouts', 'write_timeouts', 'range_slice_timeouts', 'requests_blocked_memory_current', 'requests_blocked_memory', 'shard_isolated') LIMIT 10",
     )
 )
 _register_cql_template(
@@ -2128,6 +2197,43 @@ def _scylladb_top_histogram(
     return evidence, errors
 
 
+def _scylladb_local_topology_metadata(
+    namespace: str,
+    pod_name: str,
+    *,
+    container: Optional[str],
+) -> dict[str, str]:
+    try:
+        rows, _ = _run_cql_template(
+            namespace,
+            pod_name,
+            "scylladb_local_topology.v1",
+            container=container,
+            operation="scylladb_local_topology_read",
+        )
+        if not rows:
+            return {"error": "system.local returned no row."}
+        result = {
+            name: _scylladb_value(rows[0], name)
+            for name in (
+                "cluster_name",
+                "datacenter",
+                "rack",
+                "release_version",
+                "host_id",
+                "schema_version",
+            )
+        }
+        tokens = rows[0].get("tokens")
+        if isinstance(tokens, list):
+            result["tokens"] = str(len(tokens))
+        elif tokens not in (None, ""):
+            result["tokens"] = str(tokens)
+        return result
+    except Exception as exc:
+        return {"error": _scylladb_redacted_text(exc, 160)}
+
+
 def _scylladb_schema_snapshot(
     namespace: str,
     pod_name: str,
@@ -2624,6 +2730,415 @@ def _scylladb_data_model_recommendations(
         )
     )
     return recommendations
+
+
+def _scylladb_status_nodes(output: object) -> list[dict[str, Any]]:
+    """Parse a bounded node-state view from nodetool status."""
+    current_dc = ""
+    current_rack = ""
+    nodes: list[dict[str, Any]] = []
+    for raw_line in str(output or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        dc_match = re.search(r"(?i)\bDatacenter\s*[:=]\s*([^;|]+)", line)
+        if dc_match:
+            current_dc = dc_match.group(1).strip()
+            continue
+        rack_match = re.search(r"(?i)\bRack\s*[:=]\s*([^;|]+)", line)
+        if rack_match:
+            current_rack = rack_match.group(1).strip()
+            continue
+        if not re.match(r"^[A-Za-z]{2}\s", line):
+            continue
+        fields = line.split()
+        if len(fields) < 6:
+            continue
+        state = fields[0]
+        load = fields[2]
+        token_index = 3
+        if len(fields) > 7 and re.search(r"^(?:\d+(?:\.\d+)?|[?.])$", fields[2], re.IGNORECASE) and fields[3].lower() in {"b", "kib", "mib", "gib", "tib"}:
+            load = f"{fields[2]} {fields[3]}"
+            token_index = 4
+        node = {
+            "state": state,
+            "address": fields[1],
+            "load": load,
+            "tokens": fields[token_index] if len(fields) > token_index else "",
+            "owns": fields[token_index + 1] if len(fields) > token_index + 1 else "",
+            "host_id": fields[-2] if len(fields) > 6 else fields[-1],
+            "rack": fields[-1] if len(fields) > 6 else current_rack,
+            "datacenter": current_dc,
+            "status": "up" if state.upper().startswith("U") else "down" if state.upper().startswith("D") else "unknown",
+        }
+        node["normal"] = len(state) > 1 and state[1].upper() in {"N", "L", "J", "M", "S"}
+        nodes.append(node)
+    return nodes
+
+
+def _scylladb_schema_versions(output: object, metadata_rows: list[dict[str, Any]]) -> set[str]:
+    versions: set[str] = set()
+    for match in re.finditer(r"(?i)\b([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b", str(output or "")):
+        versions.add(match.group(1).lower())
+    for row in metadata_rows:
+        value = row.get("schema_version")
+        if value not in (None, ""):
+            versions.add(str(value).lower())
+    return versions
+
+
+def _scylladb_gossip_staleness(
+    output: object,
+    now: datetime,
+) -> list[dict[str, Any]]:
+    stale: list[dict[str, Any]] = []
+    address = ""
+    for raw_line in str(output or "").splitlines():
+        line = raw_line.strip()
+        endpoint = re.match(r"^/?(?:[A-Za-z0-9_.:-]+):(\d+)$", line)
+        if endpoint:
+            address = line.lstrip("/")
+            continue
+        generation_match = re.search(r"(?i)\bgeneration\s*[:=]\s*(\d+)", line)
+        if not generation_match:
+            continue
+        try:
+            generation = int(generation_match.group(1))
+        except ValueError:
+            continue
+        age_seconds: Optional[int] = None
+        if 946_684_800 <= generation <= int(now.timestamp()) + 86400:
+            age_seconds = max(0, int(now.timestamp()) - generation)
+        if age_seconds is not None and age_seconds > _SCYLLA_GOSSIP_STALE_SECONDS:
+            stale.append({"endpoint": address or "unknown", "age_seconds": age_seconds})
+    return stale
+
+
+def _scylladb_metrics_map(rows: list[dict[str, Any]]) -> dict[str, float]:
+    result: dict[str, float] = {}
+    for row in rows:
+        name = str(row.get("metric_name", row.get("name", "")) or "").strip()
+        value = _scylladb_number(row.get("metric_value", row.get("value")))
+        if name and value is not None:
+            result[name] = value
+    return result
+
+
+def _scylladb_nodetool_counts(output: object, labels: tuple[str, ...]) -> dict[str, float]:
+    result: dict[str, float] = {}
+    for raw_line in str(output or "").splitlines():
+        for label in labels:
+            match = re.search(rf"(?i)\b{re.escape(label)}\s*[:=]\s*(-?\d+(?:\.\d+)?)", raw_line)
+            if match:
+                try:
+                    value = float(match.group(1))
+                except ValueError:
+                    continue
+                result[label] = value
+    return result
+
+
+def _scylladb_netstats_summary(output: object) -> dict[str, Any]:
+    text = str(output or "")
+    match = re.search(r"(?i)Hints in transit[^0-9]*(\d+(?:\.\d+)?)(?:\s*([A-Za-z]+))?", text)
+    hints_bytes: Optional[float] = None
+    if match:
+        hints_bytes = float(match.group(1))
+        unit = (match.group(2) or "").lower()
+        multipliers = {"": 1.0, "b": 1.0, "kb": 1024.0, "mb": 1024**2, "gb": 1024**3, "tb": 1024**4}
+        hints_bytes *= multipliers.get(unit, 1.0)
+    streaming = sum(1 for line in text.splitlines() if re.search(r"(?i)\b(?:sending|receiving|streaming)\b", line))
+    return {"hints_in_transit_bytes": hints_bytes, "streaming_activity_lines": streaming}
+
+
+def _scylladb_netstats_text(netstats: Mapping[str, Any]) -> str:
+    hints = netstats.get("hints_in_transit_bytes")
+    streaming = _scylladb_number(netstats.get("streaming_activity_lines"))
+    return (
+        f"hints_in_transit_bytes={hints:g}; streaming_activity_lines={streaming:g}"
+        if hints is not None and streaming is not None
+        else f"partial hints/streaming evidence: {netstats}"
+    )
+
+
+def _scylladb_tablet_summary(output: object) -> dict[str, Any]:
+    text = str(output or "")
+    tablets = len(re.findall(r"(?im)^\s*tablet\b", text))
+    owners = re.findall(r"(?i)\bhost[ _-]?id\s*[:=]?\s*([0-9a-f-]{8,})", text)
+    owner_counts: dict[str, int] = {}
+    for owner in owners:
+        owner_counts[owner.lower()] = owner_counts.get(owner.lower(), 0) + 1
+    return {"tablet_rows": tablets, "owner_counts": owner_counts}
+
+
+def _scylladb_replication_risks(
+    nodes: list[dict[str, Any]],
+    keyspace_rows: list[dict[str, Any]],
+) -> list[str]:
+    dc_rack_counts: dict[str, set[str]] = {}
+    for node in nodes:
+        dc = str(node.get("datacenter", "") or "")
+        rack = str(node.get("rack", "") or "")
+        if dc:
+            dc_rack_counts.setdefault(dc, set()).add(rack or "unknown")
+    risks: list[str] = []
+    for row in keyspace_rows:
+        keyspace = str(row.get("keyspace_name", "") or "")
+        replication = row.get("replication")
+        if not keyspace or not replication:
+            continue
+        if isinstance(replication, dict):
+            strategy = str(replication.get("class", "") or "")
+            dc_factors: dict[str, int] = {}
+            simple_factor: Optional[int] = None
+            for key, raw_value in replication.items():
+                if key.lower() in {"class", "replication_factor"}:
+                    if key.lower() == "replication_factor":
+                        number = _scylladb_number(raw_value)
+                        simple_factor = int(number) if number is not None else None
+                    continue
+                number = _scylladb_number(raw_value)
+                if number is not None:
+                    dc_factors[str(key)] = int(number)
+            if "SimpleStrategy" in strategy:
+                risks.append(
+                    f"keyspace={keyspace}: SimpleStrategy does not define DC or rack placement"
+                    + (f"; replication_factor={simple_factor}" if simple_factor is not None else "")
+                    + "."
+                )
+            elif dc_factors:
+                for dc, factor in sorted(dc_factors.items()):
+                    rack_count = len(dc_rack_counts.get(dc, set()))
+                    if rack_count and factor < rack_count:
+                        risks.append(
+                            f"keyspace={keyspace}: DC={dc} RF={factor} is less than observed rack_count={rack_count}."
+                        )
+                continue
+            if simple_factor is not None:
+                rack_count = max((len(racks) for racks in dc_rack_counts.values()), default=0)
+                if rack_count and simple_factor < rack_count:
+                    risks.append(f"keyspace={keyspace}: RF={simple_factor} is less than observed rack_count={rack_count}.")
+        else:
+            factor = _scylladb_replication_factor(replication)
+            number = _scylladb_number(factor)
+            rack_count = max((len(racks) for racks in dc_rack_counts.values()), default=0)
+            if number is not None and rack_count and int(number) < rack_count:
+                risks.append(f"keyspace={keyspace}: RF={int(number)} is less than observed rack_count={rack_count}.")
+    return risks
+
+
+def _scylladb_replication_overview(
+    nodes: list[dict[str, Any]],
+    keyspace_rows: list[dict[str, Any]],
+) -> list[str]:
+    dc_rack_counts: dict[str, set[str]] = {}
+    for node in nodes:
+        dc = str(node.get("datacenter", "") or "")
+        rack = str(node.get("rack", "") or "")
+        if dc:
+            dc_rack_counts.setdefault(dc, set()).add(rack or "unknown")
+    rack_summary = ", ".join(
+        f"{dc}:{len(racks)}" for dc, racks in sorted(dc_rack_counts.items())
+    ) or "unavailable"
+    overview = [f"runtime racks by DC={rack_summary}."]
+    for row in keyspace_rows[:10]:
+        keyspace = str(row.get("keyspace_name", "") or "")
+        if keyspace:
+            overview.append(f"keyspace={keyspace}; replication={row.get('replication', 'unavailable')}.")
+    return overview
+
+
+def _scylladb_operator_topology(
+    v1: Any,
+    namespace: Optional[str],
+    namespaces: set[str],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    resources: list[dict[str, Any]] = []
+    errors: list[str] = []
+    seen_resources: set[tuple[str, str]] = set()
+    target_namespaces = [namespace] if namespace else sorted(namespaces)[:16]
+    if not target_namespaces:
+        return [], ["No Kubernetes namespaces were available for optional ScyllaCluster CRD inspection."]
+    try:
+        custom = _scylladb_custom_objects(v1)
+    except Exception as exc:
+        return [], [f"ScyllaCluster CRD access unavailable: {_scylladb_redacted_text(exc, 160)}"]
+    for target_namespace in target_namespaces:
+        for plural in ("scyllaclusters", "scylladbclusters"):
+            try:
+                response = custom.list_namespaced_custom_object(
+                    group="scylla.scylladb.com",
+                    version="v1",
+                    namespace=target_namespace,
+                    plural=plural,
+                )
+                items = response.get("items", []) if isinstance(response, dict) else []
+                for resource in items:
+                    metadata = resource.get("metadata", {}) or {}
+                    resource_name = str(metadata.get("name", "") or "")
+                    resource_key = (target_namespace, resource_name)
+                    if resource_key in seen_resources:
+                        continue
+                    seen_resources.add(resource_key)
+                    datacenters: list[dict[str, Any]] = []
+                    for raw_dc in (resource.get("spec", {}) or {}).get("datacenters", []) or []:
+                        name = str(raw_dc.get("name", "") or "")
+                        replicas = _scylladb_number(raw_dc.get("replicas"))
+                        racks = []
+                        for raw_rack in raw_dc.get("racks", []) or []:
+                            rack_name = str(raw_rack.get("name", "") or "")
+                            members = _scylladb_number(raw_rack.get("members", raw_rack.get("replicas")))
+                            if rack_name:
+                                racks.append({"name": rack_name, "members": int(members) if members is not None else None})
+                        datacenters.append(
+                            {
+                                "name": name,
+                                "replicas": int(replicas) if replicas is not None else None,
+                                "racks": racks,
+                            }
+                        )
+                    resources.append(
+                        {
+                            "plural": plural,
+                            "namespace": target_namespace,
+                            "name": resource_name,
+                            "datacenters": datacenters,
+                        }
+                    )
+            except Exception as exc:
+                message = str(exc)
+                if "404" in message or "not found" in message.lower():
+                    continue
+                if "403" in message or "forbidden" in message.lower():
+                    errors.append(
+                        f"{plural} access denied (optional read-only CRD permission) in {target_namespace}: "
+                        + _scylladb_redacted_text(exc, 160)
+                    )
+                else:
+                    errors.append(f"{plural} access unavailable in {target_namespace}: {_scylladb_redacted_text(exc, 160)}")
+    return resources, errors
+
+
+def _scylladb_client_summaries(rows: list[dict[str, Any]]) -> list[ScyllaClientSummary]:
+    summaries: dict[tuple[str, str, str, str, str, str, str, str], ScyllaClientSummary] = {}
+    for row in rows:
+        driver_name = _scylladb_value(row, "driver_name", "driver")
+        driver_version = _scylladb_value(row, "driver_version", "driver_version")
+        client_type = _scylladb_value(row, "client_type", "type") or "unknown"
+        stage = _scylladb_value(row, "connection_stage", "stage") or "unknown"
+        protocol = _scylladb_value(row, "protocol_version", "protocol")
+        ssl_enabled = _scylladb_value(row, "ssl_enabled", "ssl")
+        shard = _scylladb_value(row, "shard_id", "shard")
+        raw_username = _scylladb_value(row, "username", "user")
+        username_hash = hashlib.sha256(raw_username.encode("utf-8")).hexdigest()[:12] if raw_username else "none"
+        key = (driver_name, driver_version, client_type, stage, protocol, ssl_enabled, "" if not shard else shard, username_hash)
+        summary = summaries.get(key)
+        if summary is None:
+            summary = ScyllaClientSummary(
+                driver_name=driver_name or "unknown",
+                driver_version=driver_version or "unknown",
+                client_type=client_type,
+                connection_stage=stage,
+                protocol_version=protocol or "unknown",
+                ssl_enabled=ssl_enabled or "unknown",
+                username_hash=username_hash,
+            )
+            summaries[key] = summary
+        summary.connection_count += 1
+        if shard:
+            summary.shard_ids.add(shard)
+        else:
+            summary.missing_shard_ids += 1
+    return sorted(
+        summaries.values(),
+        key=lambda item: (-item.connection_count, item.driver_name, item.driver_version, item.connection_stage),
+    )
+
+
+def _scylladb_request_mix(rows: list[dict[str, Any]]) -> dict[str, int]:
+    mix = {
+        "sampled_rows": 0,
+        "read": 0,
+        "write": 0,
+        "range_scan": 0,
+        "lwt": 0,
+        "batch": 0,
+        "alternator": 0,
+    }
+    for row in rows:
+        sql = str(row.get("command", row.get("query", "")) or "")
+        if not sql:
+            continue
+        mix["sampled_rows"] += 1
+        if _scylladb_is_range_scan(sql):
+            mix["range_scan"] += 1
+        if re.search(r"(?i)\bbegin\s+batch\b|\bbatch\s*:", sql):
+            mix["batch"] += 1
+        if re.search(r"(?i)\bif\s+(?:not\s+)?exists\b", sql):
+            mix["lwt"] += 1
+        if re.search(r"(?i)\bselect\b", sql):
+            mix["read"] += 1
+        if re.search(r"(?i)\b(?:insert|update|delete|batch)\b", sql):
+            mix["write"] += 1
+        if "alternator" in sql.lower() or "dynamodb" in sql.lower():
+            mix["alternator"] += 1
+    return mix
+
+
+def _scylladb_workload_recommendations(
+    summaries: list[ScyllaClientSummary],
+    metrics: dict[str, float],
+    nodetool_counts: dict[str, float],
+    request_mix: dict[str, int],
+    netstats: dict[str, Any],
+) -> list[str]:
+    recommendations: list[str] = []
+    missing_shards = sum(summary.missing_shard_ids for summary in summaries)
+    if missing_shards:
+        recommendations.append(
+            f"- Verify client shard-awareness and token-awareness; evidence: {missing_shards} sampled connection(s) omit shard_id."
+        )
+    shard_totals = [
+        sum(int(_scylladb_number(shard) or 0) if str(shard).isdigit() else 1 for shard in summary.shard_ids)
+        for summary in summaries
+    ]
+    if shard_totals and max(shard_totals) >= max(2, min(shard_totals) * 3):
+        recommendations.append(
+            f"- Review shard connection balance; evidence: maximum={max(shard_totals)}, minimum={min(shard_totals)}."
+        )
+    if summaries and all(summary.driver_name == "unknown" for summary in summaries):
+        recommendations.append("- Collect driver name/version evidence; missing metadata prevents a shard-awareness assessment.")
+    for name, value in sorted(metrics.items()):
+        lowered = name.lower()
+        if any(word in lowered for word in ("timeout", "unavailable", "blocked", "shed", "overload")) and value > 0:
+            recommendations.append(
+                f"- Review {name}; evidence: metric_value={value:g}. Check overload, retry, timeout, and driver back-pressure settings."
+            )
+    for name, value in sorted(nodetool_counts.items()):
+        lowered = name.lower()
+        if any(word in lowered for word in ("timeout", "unavailable", "exception", "pending")) and value > 0:
+            recommendations.append(
+                f"- Review nodetool {name}; evidence: value={value:g}. Treat this as node-local unless confirmed on other nodes."
+            )
+    if request_mix.get("batch", 0):
+        recommendations.append(
+            f"- Review batch use; evidence: {request_mix['batch']} sampled slow statement(s) have batch shape. Prefer bounded per-partition batches only."
+        )
+    if request_mix.get("lwt", 0):
+        recommendations.append(
+            f"- Review LWT frequency and contention; evidence: {request_mix['lwt']} sampled statement(s) contain IF [NOT] EXISTS."
+        )
+    if request_mix.get("range_scan", 0):
+        recommendations.append(
+            f"- Review range-scan shape and paging; evidence: {request_mix['range_scan']} sampled statement(s) have range predicates."
+        )
+    hints = netstats.get("hints_in_transit_bytes")
+    if hints is not None and hints > 0:
+        recommendations.append(
+            f"- Review hinted-handoff backlog and node health; evidence: hints_in_transit_bytes={hints:g}."
+        )
+    return recommendations
+
 
 
 def get_scylladb_slow_queries(
@@ -3129,5 +3644,526 @@ def recommend_scylladb_data_model(
             "table": table,
             "tables_reviewed": len(table_rows),
             "recommendations": recommendation_count,
+        },
+    )
+def get_scylladb_topology_report(
+    namespace: Optional[str] = None,
+    pod: Optional[str] = None,
+    output_mode: str = "human",
+    *,
+    container: Optional[str] = None,
+    label_selector: Optional[str] = None,
+) -> str:
+    """Report ScyllaDB topology, gossip, Raft/schema, tablets, and streaming evidence read-only."""
+    tool = "get_scylladb_topology_report"
+    mode = "human"
+    try:
+        mode = _scylladb_output_mode(output_mode)
+        from .tools import _load_kubernetes_client
+
+        v1 = _load_kubernetes_client()
+        pods = _scylladb_pod_candidates(v1, namespace, pod, label_selector)
+    except Exception as exc:
+        return _scylladb_tool_error(tool, f"Error preparing ScyllaDB topology report: {exc}", mode)
+
+    if not pods:
+        return _scylladb_tool_error(
+            tool,
+            "No ScyllaDB database node pods found. Use find_database_pods with 'scylladb' to confirm labels.",
+            mode,
+        )
+    pods = sorted(pods, key=lambda item: (item.metadata.namespace, item.metadata.name))
+    primary = pods[0]
+    namespace_name = primary.metadata.namespace
+    pod_name = primary.metadata.name
+    label = f"{namespace_name}/{pod_name}"
+    errors: list[str] = []
+    status_output = ""
+    describe_output = ""
+    gossip_output = ""
+    statusgossip_output = ""
+    statusbinary_output = ""
+    netstats_output = ""
+    describering_output = ""
+    try:
+        status_output = _run_nodetool(namespace_name, pod_name, ["nodetool", "status"], container)
+        describe_output = _run_nodetool(namespace_name, pod_name, ["nodetool", "describecluster"], container)
+        gossip_output = _run_nodetool(namespace_name, pod_name, ["nodetool", "gossipinfo"], container)
+        statusgossip_output = _run_nodetool(namespace_name, pod_name, ["nodetool", "statusgossip"], container)
+        statusbinary_output = _run_nodetool(namespace_name, pod_name, ["nodetool", "statusbinary"], container)
+        netstats_output = _run_nodetool(namespace_name, pod_name, ["nodetool", "netstats"], container)
+    except Exception as exc:
+        errors.append(f"{label}: nodetool topology evidence unavailable: {_scylladb_redacted_text(exc, 240)}")
+
+    local = _scylladb_local_topology_metadata(namespace_name, pod_name, container=container)
+    if local.get("error"):
+        errors.append(f"{label}: system.local topology metadata unavailable: {local['error']}")
+    peer_rows: list[dict[str, Any]] = []
+    for template_id, source in (("scylladb_peers.v1", "system.peers"), ("scylladb_peers_v2.v1", "system.peers_v2")):
+        try:
+            rows, _ = _run_cql_template(
+                namespace_name,
+                pod_name,
+                template_id,
+                container=container,
+                operation="scylladb_peer_metadata_read",
+                request_timeout=60,
+            )
+            peer_rows.extend(rows)
+            if not rows:
+                errors.append(f"{label}: {source} returned no peer rows.")
+        except Exception as exc:
+            errors.append(f"{label}: {source} unavailable: {_scylladb_redacted_text(exc, 240)}")
+    try:
+        keyspace_rows, _ = _run_cql_template(
+            namespace_name,
+            pod_name,
+            "scylladb_keyspaces.v1",
+            container=container,
+            operation="scylladb_replication_metadata_read",
+            request_timeout=60,
+        )
+    except Exception as exc:
+        keyspace_rows = []
+        errors.append(f"{label}: system_schema.keyspaces unavailable: {_scylladb_redacted_text(exc, 240)}")
+
+    nodes = _scylladb_status_nodes(status_output)
+    gossip_nodes = _scylladb_status_nodes(statusgossip_output)
+    release_versions = {str(row.get("release_version", "") or "") for row in peer_rows if str(row.get("release_version", "") or "")}
+    if local.get("release_version"):
+        release_versions.add(str(local["release_version"]))
+    schema_versions = _scylladb_schema_versions(describe_output, [local, *peer_rows])
+    now = datetime.now(timezone.utc)
+    stale_gossip = _scylladb_gossip_staleness(gossip_output, now)
+
+    down_nodes = [node for node in nodes if node["status"] == "down"]
+    confirmed_down: set[str] = set()
+    unconfirmed_down: set[str] = set()
+    confirmations: list[str] = []
+    confirmation_pod = next(
+        (candidate for candidate in pods[1:] if candidate.metadata.name != pod_name),
+        None,
+    )
+    if not confirmation_pod and namespace:
+        try:
+            other_pods = _scylladb_pod_candidates(v1, namespace, None, label_selector)
+            confirmation_pod = next((candidate for candidate in other_pods if candidate.metadata.name != pod_name), None)
+        except Exception as exc:
+            errors.append(f"{label}: second-node confirmation unavailable: {_scylladb_redacted_text(exc, 160)}")
+    if confirmation_pod:
+        confirm_namespace = confirmation_pod.metadata.namespace
+        confirm_pod = confirmation_pod.metadata.name
+        confirm_label = f"{confirm_namespace}/{confirm_pod}"
+        try:
+            confirm_nodes = _scylladb_status_nodes(
+                _run_nodetool(confirm_namespace, confirm_pod, ["nodetool", "status"], container)
+            )
+            confirmations.append(f"Second node checked: {confirm_label}.")
+            for node in down_nodes:
+                identity = str(node.get("host_id", "") or node.get("address", ""))
+                same = next(
+                    (
+                        candidate
+                        for candidate in confirm_nodes
+                        if candidate.get("host_id") == node.get("host_id")
+                        or candidate.get("address") == node.get("address")
+                    ),
+                    None,
+                )
+                if same and same.get("status") == "down":
+                    confirmed_down.add(identity)
+                elif same and same.get("status") == "up":
+                    confirmations.append(f"Second node reports {identity} up; down status remains unconfirmed.")
+                else:
+                    unconfirmed_down.add(identity)
+        except Exception as exc:
+            errors.append(f"{confirm_label}: second-node confirmation unavailable: {_scylladb_redacted_text(exc, 240)}")
+            for node in down_nodes:
+                unconfirmed_down.add(str(node.get("host_id", "") or node.get("address", "")))
+    else:
+        for node in down_nodes:
+            unconfirmed_down.add(str(node.get("host_id", "") or node.get("address", "")))
+        confirmations.append("No second database node was available for down-node confirmation.")
+
+    dc_groups: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for node in nodes:
+        dc = str(node.get("datacenter", "") or "unknown")
+        rack = str(node.get("rack", "") or "unknown")
+        dc_groups.setdefault(dc, {}).setdefault(rack, []).append(node)
+    token_counts: dict[str, int] = {}
+    for node in nodes:
+        number = _scylladb_number(node.get("tokens"))
+        identity = str(node.get("host_id", "") or node.get("address", ""))
+        if number is not None:
+            token_counts[identity] = int(number)
+
+    token_values = [value for value in token_counts.values() if value > 0]
+    token_imbalance = bool(token_values) and len(token_values) > 1 and max(token_values) >= min(token_values) * 2
+    keyspaces = [
+        row for row in keyspace_rows if not str(row.get("keyspace_name", "")).startswith("system")
+    ]
+    table_target = ""
+    for row in keyspaces:
+        candidate = str(row.get("keyspace_name", "") or "")
+        if candidate and _SCYLLA_IDENTIFIER_RE.fullmatch(candidate):
+            table_target = candidate
+            break
+    if table_target:
+        try:
+            describering_output = _run_nodetool(
+                namespace_name,
+                pod_name,
+                ["nodetool", "describering", table_target],
+                container,
+            )
+        except Exception as exc:
+            errors.append(f"{label}: nodetool describering {table_target} unavailable: {_scylladb_redacted_text(exc, 160)}")
+    tablets = _scylladb_tablet_summary(describering_output)
+    netstats = _scylladb_netstats_summary(netstats_output)
+    replication_risks = _scylladb_replication_risks(nodes, keyspace_rows)
+    replication_overview = _scylladb_replication_overview(nodes, keyspace_rows)
+
+    try:
+        namespaces = {item.metadata.namespace for item in pods}
+        operator_resources, operator_errors = _scylladb_operator_topology(v1, namespace, namespaces)
+        errors.extend(f"{error}" for error in operator_errors)
+    except Exception as exc:
+        operator_resources = []
+        errors.append(f"{label}: ScyllaCluster CRD access unavailable: {_scylladb_redacted_text(exc, 160)}")
+
+    kubernetes_dcs = {
+        _scylladb_value(_scylladb_topology_hints(item), "datacenter")
+        for item in pods
+        if _scylladb_value(_scylladb_topology_hints(item), "datacenter")
+    }
+    kubernetes_racks = {
+        _scylladb_value(_scylladb_topology_hints(item), "rack")
+        for item in pods
+        if _scylladb_value(_scylladb_topology_hints(item), "rack")
+    }
+    runtime_dcs = set(dc_groups)
+    runtime_racks = {rack for racks in dc_groups.values() for rack in racks}
+    label_mismatches: list[str] = []
+    if pod is None and kubernetes_dcs and runtime_dcs and kubernetes_dcs != runtime_dcs:
+        label_mismatches.append(f"datacenter labels={','.join(sorted(kubernetes_dcs))} vs runtime={','.join(sorted(runtime_dcs))}")
+    if pod is None and kubernetes_racks and runtime_racks and kubernetes_racks != runtime_racks:
+        label_mismatches.append(f"rack labels={','.join(sorted(kubernetes_racks))} vs runtime={','.join(sorted(runtime_racks))}")
+
+    section = [
+        f"### {label}",
+        "- Evidence: nodetool status, describecluster, gossipinfo, statusgossip, statusbinary, netstats, "
+        "and selected system.local/peers metadata. Each optional source is reported separately.",
+    ]
+    context = ", ".join(
+        f"{name}={local[name]}"
+        for name in ("cluster_name", "datacenter", "rack", "release_version", "host_id", "schema_version")
+        if local.get(name)
+    )
+    if context:
+        section.append(f"- Node context: {context}.")
+    section.append(f"- Runtime node sample from the selected source: {len(nodes)}.")
+    if nodes:
+        section.append("- Nodes by datacenter and rack:")
+        for dc in sorted(dc_groups):
+            for rack in sorted(dc_groups[dc]):
+                rack_nodes = dc_groups[dc][rack]
+                section.append(f"  - DC={dc}; rack={rack}; nodes={len(rack_nodes)}.")
+                for node in sorted(rack_nodes, key=lambda item: str(item.get("address", ""))):
+                    section.append(
+                        f"    - state={node['state']}; status={node['status']}; load={node['load']}; "
+                        f"tokens={node['tokens']}; ownership={node['owns'] or 'unavailable'}; "
+                        f"host_id={node['host_id']}."
+                    )
+    else:
+        section.append("- No node rows were parsed; preserve the raw nodetool evidence gap rather than asserting topology.")
+    down_text = ", ".join(sorted(confirmed_down | unconfirmed_down)) or "none"
+    confirmed_text = ", ".join(sorted(confirmed_down)) or "none"
+    if not down_nodes:
+        section.append("- Down or partitioned nodes: none were parsed from the selected view; no down-node claim is asserted.")
+    section.append(f"- Unreachable nodes: {down_text}; second-node-confirmed down: {confirmed_text}.")
+    section.extend(f"- {text}" for text in confirmations)
+    if unconfirmed_down:
+        section.append("- Down or partitioned status was not confirmed from a second node and is not asserted.")
+    if stale_gossip:
+        section.append(f"- Gossip staleness older than {_SCYLLA_GOSSIP_STALE_SECONDS}s: {len(stale_gossip)} endpoint(s).")
+        for item in stale_gossip[:10]:
+            section.append(f"  - endpoint={item['endpoint']}; age_seconds={item['age_seconds']}.")
+    else:
+        section.append("- Gossip staleness: none above the threshold in the bounded view, or generation timing was unavailable.")
+    section.append(
+        f"- Schema agreement: {len(schema_versions)} schema_version(s); "
+        + ("disagreement suspected" if len(schema_versions) > 1 else "agreement or unavailable")
+        + "."
+    )
+    section.append(f"- Release versions observed: {', '.join(sorted(release_versions)) or 'unavailable'}; skew={'yes' if len(release_versions) > 1 else 'no'}.")
+    section.append(f"- Token counts: {token_counts or 'unavailable'}; token imbalance={'yes' if token_imbalance else 'no'}.")
+    if table_target:
+        section.append(
+            f"- Tablet placement from nodetool describering {table_target}: tablet_rows={tablets['tablet_rows']}; "
+            f"owner_counts={tablets['owner_counts'] or 'unavailable'}."
+        )
+        if len(tablets["owner_counts"]) > 1:
+            values = list(tablets["owner_counts"].values())
+            if max(values) >= min(values) * 2:
+                section.append("- Tablet placement imbalance suspected from bounded describering owner counts.")
+    else:
+        section.append("- Tablet placement: no non-system keyspace was available for a bounded describering sample.")
+    if replication_risks:
+        section.extend(["- Replication/rack risks:", *(f"  - {risk}" for risk in replication_risks[:10])])
+    else:
+        section.append("- Replication/rack comparison: no RF-vs-rack mismatch was supported by readable metadata.")
+    section.extend(["- RF-versus-rack evidence:", *(f"  - {line}" for line in replication_overview[:12])])
+    section.append(f"- Hinted-handoff and streaming evidence: {_scylladb_netstats_text(netstats)}.")
+    section.append("- Native transport status: " + ("present in statusbinary output" if statusbinary_output.strip() else "unavailable") + ".")
+
+    if operator_resources:
+        desired_lines: list[str] = []
+        desired_dcs: set[str] = set()
+        desired_racks: set[str] = set()
+        desired_total: Optional[int] = 0
+        for resource in operator_resources:
+            dc_parts = []
+            for dc in resource["datacenters"]:
+                rack_parts = ",".join(
+                    f"{rack['name']}:{rack['members'] if rack['members'] is not None else 'unknown'}"
+                    for rack in dc["racks"]
+                )
+                dc_parts.append(f"{dc['name']}={dc['replicas'] if dc['replicas'] is not None else 'unknown'}")
+                if dc["name"]:
+                    desired_dcs.add(dc["name"])
+                for rack in dc["racks"]:
+                    if rack["name"]:
+                        desired_racks.add(rack["name"])
+                if desired_total is not None and dc["replicas"] is not None:
+                    desired_total += int(dc["replicas"])
+                elif desired_total is not None and any(rack["members"] is not None for rack in dc["racks"]):
+                    desired_total += sum(int(rack["members"]) for rack in dc["racks"] if rack["members"] is not None)
+                elif desired_total is not None:
+                    desired_total = None
+            desired_lines.append(f"{resource['namespace']}/{resource['name']} ({resource['plural']}): {', '.join(dc_parts)}")
+        section.extend(["- Operator CRD desired topology (hints, not runtime):", *(f"  - {line}" for line in desired_lines)])
+        section.append(f"- Desired DC/rack set={','.join(sorted(desired_dcs | desired_racks)) or 'unavailable'}.")
+        if desired_total is not None and desired_total != len(nodes):
+            section.append(f"- Desired member total {desired_total} differs from parsed runtime node count {len(nodes)}.")
+        if label_mismatches:
+            section.extend(["- Kubernetes label/runtime mismatch:", *(f"  - {item}" for item in label_mismatches)])
+        else:
+            section.append("- Kubernetes label/runtime comparison: no mismatch was supported by readable hints.")
+    else:
+        section.append("- Operator CRD desired topology: unavailable; Kubernetes labels remain hints and are not authoritative.")
+
+    if not gossip_output and not statusgossip_output:
+        section.append("- Gossip-view limitation: neither gossipinfo nor statusgossip was readable; cluster-wide gossip cannot be asserted.")
+    section.append(
+        "- Fan-out assumption: runtime views are node-local. The report checks one primary and one confirmation node only; "
+        "larger clusters can have stale or incomplete views."
+    )
+    if errors:
+        section.extend(["Evidence errors:", *(f"- {error}" for error in errors)])
+    section.append("- All findings are advisory. No topology, data, configuration, or Kubernetes state was changed.")
+    report = [
+        "ScyllaDB topology, gossip, Raft/schema, and tablets analysis (advisory only):",
+        "",
+        *section,
+    ]
+    return _scylladb_tool_output(
+        tool,
+        "\n".join(report),
+        mode,
+        metadata={
+            "namespace": namespace,
+            "pod": pod,
+            "selected_pod": label,
+            "runtime_nodes": len(nodes),
+            "confirmed_down_nodes": len(confirmed_down),
+            "schema_version_count": len(schema_versions),
+        },
+    )
+
+
+def get_scylladb_workload_report(
+    namespace: Optional[str] = None,
+    pod: Optional[str] = None,
+    minutes: int = 60,
+    output_mode: str = "human",
+    *,
+    container: Optional[str] = None,
+    label_selector: Optional[str] = None,
+) -> str:
+    """Report bounded ScyllaDB clients, scheduler pressure, and request/error evidence read-only."""
+    tool = "get_scylladb_workload_report"
+    mode = "human"
+    try:
+        mode = _scylladb_output_mode(output_mode)
+        try:
+            minutes = int(minutes)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("minutes must be an integer.") from exc
+        minutes = max(1, min(_SCYLLA_MAX_MINUTES, minutes))
+        from .tools import _load_kubernetes_client
+
+        v1 = _load_kubernetes_client()
+        pods = _scylladb_pod_candidates(v1, namespace, pod, label_selector)
+    except Exception as exc:
+        return _scylladb_tool_error(tool, f"Error preparing ScyllaDB workload report: {exc}", mode)
+
+    if not pods:
+        return _scylladb_tool_error(
+            tool,
+            "No ScyllaDB database node pods found. Use find_database_pods with 'scylladb' to confirm labels.",
+            mode,
+        )
+    pods = sorted(pods, key=lambda item: (item.metadata.namespace, item.metadata.name))[:_SCYLLA_WORKLOAD_POD_LIMIT]
+    sections: list[str] = []
+    errors: list[str] = []
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+    for pod_item in pods:
+        namespace_name = pod_item.metadata.namespace
+        pod_name = pod_item.metadata.name
+        label = f"{namespace_name}/{pod_name}"
+        try:
+            client_rows: list[dict[str, Any]] = []
+            metric_rows: list[dict[str, Any]] = []
+            slow_rows: list[dict[str, Any]] = []
+            try:
+                client_rows, _ = _run_cql_template(
+                    namespace_name,
+                    pod_name,
+                    "scylladb_clients.v1",
+                    container=container,
+                    operation="scylladb_clients_read",
+                    request_timeout=60,
+                )
+            except Exception as exc:
+                errors.append(f"{label}: system.clients unavailable: {_scylladb_redacted_text(exc, 240)}")
+            try:
+                metric_rows, _ = _run_cql_template(
+                    namespace_name,
+                    pod_name,
+                    "scylladb_workload_metrics.v1",
+                    container=container,
+                    operation="scylladb_metrics_read",
+                    request_timeout=60,
+                )
+            except Exception as exc:
+                errors.append(f"{label}: selected system.metrics unavailable: {_scylladb_redacted_text(exc, 240)}")
+            try:
+                slow_rows, _ = _run_cql_template(
+                    namespace_name,
+                    pod_name,
+                    "scylladb_node_slow_log.v1",
+                    {"limit": _SCYLLA_TRACE_ROW_LIMIT},
+                    container=container,
+                    operation="scylladb_slow_log_read",
+                    request_timeout=60,
+                )
+            except Exception as exc:
+                errors.append(f"{label}: system_traces.node_slow_log unavailable: {_scylladb_redacted_text(exc, 240)}")
+            selected_rows = []
+            unknown_time_rows = 0
+            for row in slow_rows:
+                started_at = _scylladb_timestamp(row.get("started_at"))
+                if started_at is None:
+                    unknown_time_rows += 1
+                elif started_at < cutoff:
+                    continue
+                selected_rows.append(row)
+
+            summaries = _scylladb_client_summaries(client_rows)
+            metrics = _scylladb_metrics_map(metric_rows)
+            nodetool_counts: dict[str, float] = {}
+            try:
+                info_output = _run_nodetool(namespace_name, pod_name, ["nodetool", "info"], container)
+                nodetool_counts.update(
+                    _scylladb_nodetool_counts(info_output, ("Exception count", "Pending tasks", "Blocked memory current"))
+                )
+            except Exception as exc:
+                errors.append(f"{label}: nodetool info unavailable: {_scylladb_redacted_text(exc, 240)}")
+            try:
+                proxy_output = _run_nodetool(namespace_name, pod_name, ["nodetool", "proxyhistograms"], container)
+                proxy_evidence = _parse_nodetool_histogram(proxy_output)
+            except Exception as exc:
+                proxy_evidence = []
+                errors.append(f"{label}: nodetool proxyhistograms unavailable: {_scylladb_redacted_text(exc, 240)}")
+            try:
+                compaction_output = _run_nodetool(namespace_name, pod_name, ["nodetool", "compactionstats", "-H"], container)
+                compaction_tasks = _scylladb_nodetool_counts(compaction_output, ("Pending compactions", "Active compactions"))
+            except Exception as exc:
+                compaction_tasks = {}
+                errors.append(f"{label}: nodetool compactionstats unavailable: {_scylladb_redacted_text(exc, 240)}")
+            try:
+                netstats_output = _run_nodetool(namespace_name, pod_name, ["nodetool", "netstats"], container)
+                netstats = _scylladb_netstats_summary(netstats_output)
+            except Exception as exc:
+                netstats = {"hints_in_transit_bytes": None, "streaming_activity_lines": 0}
+                errors.append(f"{label}: nodetool netstats unavailable: {_scylladb_redacted_text(exc, 240)}")
+            request_mix = _scylladb_request_mix(selected_rows)
+            recommendations = _scylladb_workload_recommendations(summaries, metrics, nodetool_counts, request_mix, netstats)
+
+            section = [
+                f"### {label}",
+                f"- Window: last {minutes} minute(s); slow-log sample is bounded at {_SCYLLA_TRACE_ROW_LIMIT} rows.",
+                "- Evidence: system.clients, selected system.metrics, existing system_traces.node_slow_log, "
+                "and nodetool info/proxyhistograms/compactionstats/netstats. Each source is optional and node-local.",
+                f"- Client connection sample: {len(client_rows)} row(s); driver summary groups: {len(summaries)}.",
+            ]
+            for summary in summaries[:10]:
+                section.append(
+                    f"  - driver={summary.driver_name}; version={summary.driver_version}; type={summary.client_type}; "
+                    f"stage={summary.connection_stage}; protocol={summary.protocol_version}; TLS={summary.ssl_enabled}; "
+                    f"user={summary.username_hash}; "
+                    f"connections={summary.connection_count}; shards={','.join(sorted(summary.shard_ids)) or 'missing'}; "
+                    f"missing_shard_rows={summary.missing_shard_ids}."
+                )
+            if not summaries:
+                section.append("  - No readable client rows; do not infer connection health.")
+            metrics_text = ", ".join(f"{name}={value:g}" for name, value in sorted(metrics.items())) or "unavailable"
+            nodetool_text = ", ".join(f"{name}={value:g}" for name, value in sorted(nodetool_counts.items())) or "unavailable"
+            compaction_text = ", ".join(f"{name}={value:g}" for name, value in sorted(compaction_tasks.items())) or "unavailable"
+            section.append(f"- Coordinator/overload/error counters: {metrics_text}.")
+            section.append(f"- nodetool node-local counts: {nodetool_text}.")
+            section.append(f"- Background compaction counts: {compaction_text}.")
+            section.append(f"- Request mix in bounded slow-log sample: {request_mix}.")
+            section.append(f"- Proxy latency percentile evidence: {proxy_evidence or 'unavailable'}.")
+            section.append(f"- Hinted-handoff/streaming snapshot: {_scylladb_netstats_text(netstats)}.")
+            if slow_rows:
+                section.append(
+                    f"- Slow-log rows retained in the bounded sample: {len(slow_rows)}; "
+                    f"in-window rows={len(selected_rows)}; rows without parseable time={unknown_time_rows}."
+                )
+            else:
+                section.append("- No system_traces.node_slow_log rows were read; request-mix and error inference is not available.")
+            section.append(
+                "- Client identifiers, client addresses, usernames, credentials, and application rows are not collected or echoed."
+            )
+            if recommendations:
+                section.extend(["Evidence-linked advisory recommendations:", *recommendations])
+            else:
+                section.append("No workload recommendation is supported by this node's evidence.")
+            section.append("- This is node-local evidence; other Scylla nodes may coordinate different traffic.")
+            section.append("- All findings are advisory. No client, scheduling, retry, configuration, data, or Kubernetes state was changed.")
+            sections.append("\n".join(section))
+        except Exception as exc:
+            errors.append(f"{label}: {_scylladb_redacted_text(exc, 320)}")
+
+    if not sections and errors:
+        return _scylladb_tool_error(tool, "; ".join(errors), mode)
+    report = [
+        f"ScyllaDB workload, clients, and errors analysis for up to {_SCYLLA_WORKLOAD_POD_LIMIT} node(s) (advisory only):",
+        "",
+        *"\n\n".join(sections).splitlines(),
+    ]
+    if errors:
+        report.extend(["Skipped pods/evidence errors:", *(f"- {error}" for error in errors), ""])
+    report.append("No changes were made; this analysis is advisory only.")
+    return _scylladb_tool_output(
+        tool,
+        "\n".join(report),
+        mode,
+        metadata={
+            "namespace": namespace,
+            "pod": pod,
+            "minutes": minutes,
+            "pods_examined": len(pods),
         },
     )

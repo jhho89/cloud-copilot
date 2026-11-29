@@ -31,6 +31,8 @@ from .scylla import (
     get_scylladb_compaction_report,
     get_scylladb_resource_report,
     analyze_scylladb_partitions,
+    get_scylladb_topology_report,
+    get_scylladb_workload_report,
 )
 from .idle_metrics import collect_database_idle_assessment
 from dotenv import load_dotenv
@@ -58,6 +60,8 @@ Available tools:
 - get_scylladb_compaction_report: Read compaction, tombstone, GC-grace, repair-cadence, and snapshot evidence without running compactions or repairs.
 - get_scylladb_resource_report: Read memory, shard, scheduler, cache, disk, Kubernetes tuning, and large-partition evidence without changing resources.
 - analyze_scylladb_partitions: Collect one bounded node-local toppartitions sample and large-partition evidence with partition keys hashed or unavailable.
+- get_scylladb_topology_report: Read-only topology, gossip, Raft/schema, tokens/tablets, hints, and streaming evidence with Kubernetes/CRD hints and limitations.
+- get_scylladb_workload_report: Read bounded system.clients metadata, safe metrics, slow-log request mix, scheduler pressure, and node-local error evidence for advisory client tuning.
 - get_clickhouse_parts_report: Read only system.parts, merge, mutation, detached-part, part-log, and error evidence for MergeTree forensics.
 - get_clickhouse_resource_report: Read only system memory/cache/disk/storage-policy evidence and metadata-only table, partition, and column size leaders.
 - get_mysql_slow_queries: Read recent slow-query entries from database pod logs, or from an operator-allowlisted file via a read-only tail exec.
@@ -208,6 +212,17 @@ For ScyllaDB memory, shard, disk, and hot-partition analysis:
 3. If shard-local virtual evidence or disk capacity is unavailable, report the prerequisite rather than inventing utilization. Cloud/Monitoring and in-process virtual-table behavior are version-dependent.
 4. Hash or omit partition keys; never print raw partition-key values. One node's toppartitions sample is node-local.
 5. Advise on hot partitions, shard-aware drivers, compaction scheduling, CPU pinning, Guaranteed QoS, and memory-limit alignment only with triggering evidence and explicitly state that no change was applied.
+For ScyllaDB topology, gossip, Raft/schema, and tablets:
+1. Use get_scylladb_topology_report. Prefer namespace and pod. It reads only registered metadata queries and the existing read-only nodetool allowlist: status, describecluster, gossipinfo, statusgossip, statusbinary, netstats, and one bounded describering target.
+2. Report node state, load, ownership, host ID, rack grouping, schema agreement, release skew, token/tablet evidence, replication-versus-rack risks, hinted-handoff backlog, and streaming activity. Kubernetes and operator CRD topology are hints; runtime evidence remains authoritative.
+3. Never assert a node is down or partitioned without second-node confirmation. If no second node or second view is readable, keep the finding unconfirmed.
+4. State gossip-view and fan-out limitations explicitly. A primary node's view is not cluster-wide truth.
+
+For ScyllaDB workload, clients, and errors:
+1. Use get_scylladb_workload_report for driver, shard, connection-stage, TLS, request-mix, overload, timeout, unavailable, scheduler, and hinted-handoff evidence. It supports a bounded 1-10080-minute window and examines at most three nodes.
+2. It reads only system.clients where available, selected system.metrics virtual-table counters, existing system_traces.node_slow_log evidence, and safe nodetool views. It hashes usernames, omits client addresses, never reads application rows, and never changes connections or settings.
+3. Report missing shard IDs, shard imbalance, old or absent driver metadata, batch/LWT/range-scan shape, and background-versus-user scheduler pressure only with evidence. Missing sources are prerequisites, not conclusions.
+4. Advise on shard-aware/token-aware drivers, load balancing, pool sizing, retries, speculative execution, and batch misuse without issuing or claiming any change.
 
 For Redis/Valkey output:
 1. Every Redis/Valkey diagnostic supports output_mode='human' (default) or output_mode='json'. JSON is a stable envelope with schema_version, tool, status, generated_at, data.report, and metadata/errors; keep the human Markdown text unchanged unless the user asks for JSON.
@@ -254,6 +269,8 @@ The tool reads Kubernetes pod logs by default for MySQL/MariaDB, which must have
         get_scylladb_compaction_report,
         get_scylladb_resource_report,
         analyze_scylladb_partitions,
+        get_scylladb_topology_report,
+        get_scylladb_workload_report,
     ],
 )
 
