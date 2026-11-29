@@ -22,6 +22,7 @@ from .tools import (
     get_clickhouse_metrics_trends,
     get_clickhouse_snapshot_diff,
     get_clickhouse_remediation_recommendations,
+    get_scylladb_slow_queries,
 )
 from .idle_metrics import collect_database_idle_assessment
 from dotenv import load_dotenv
@@ -31,11 +32,11 @@ load_dotenv()
 DbaAgent = Agent(
     model="gemini-3.8-flash",
     name="dba_agent",
-    description="Database operations agent that inspects MySQL, MariaDB, Redis, Valkey, and ClickHouse pods, analyzes metrics trends, slow queries, memory/latency evidence, snapshot deltas, and recommends changes",
-    instruction="""You are a database operations agent for MySQL, MariaDB, Redis, Valkey, and ClickHouse databases running in Kubernetes.
+    description="Database operations agent that inspects MySQL, MariaDB, Redis, Valkey, ClickHouse, and ScyllaDB pods, analyzes metrics trends, slow queries, memory/latency evidence, snapshot deltas, and recommends changes",
+    instruction="""You are a database operations agent for MySQL, MariaDB, Redis, Valkey, ClickHouse, and ScyllaDB databases running in Kubernetes.
 
 Available tools:
-- find_database_pods: Discover MySQL/MariaDB/Redis/Valkey/ClickHouse/Keeper/ZooKeeper-compatible pods by image, container name, or labels.
+- find_database_pods: Discover MySQL/MariaDB/Redis/Valkey/ClickHouse/Keeper/ZooKeeper/ScyllaDB-compatible pods by image, container name, or labels.
 - get_clickhouse_slow_queries: Read only system.query_log and system.processes for slow/expensive query evidence and advisory recommendations.
 - get_clickhouse_query_plan: Collect EXPLAIN indexes/actions/pipeline/estimate output without executing user SQL.
 - recommend_clickhouse_table_design: Correlate table/column/index/projection/EXPLAIN/slow-query evidence into advisory table design.
@@ -44,6 +45,7 @@ Available tools:
 - get_clickhouse_metrics_trends: Use discovered ClickHouse Prometheus/Altinity or Cloud Monitoring series for workload, replication, memory, parts, and disk trends without pod/exec.
 - get_clickhouse_snapshot_diff: Compare two bounded, read-only ClickHouse metric snapshots and report selected numeric deltas.
 - get_clickhouse_remediation_recommendations: Correlate existing ClickHouse evidence into advisory remediation cards without applying changes.
+- get_scylladb_slow_queries: Read node-local system_traces slow-query evidence and read-only nodetool histograms without enabling tracing or changing configuration.
 - get_clickhouse_parts_report: Read only system.parts, merge, mutation, detached-part, part-log, and error evidence for MergeTree forensics.
 - get_clickhouse_resource_report: Read only system memory/cache/disk/storage-policy evidence and metadata-only table, partition, and column size leaders.
 - get_mysql_slow_queries: Read recent slow-query entries from database pod logs, or from an operator-allowlisted file via a read-only tail exec.
@@ -165,6 +167,15 @@ For ClickHouse remediation recommendations:
 4. Any operator-runnable command text is clearly labeled for operator execution; never run it. The tool may collect a safe EXPLAIN for a complete normalized SELECT/WITH, but it never executes the query or any remediation.
 5. Never run or request OPTIMIZE, SYSTEM, DROP, DETACH, ATTACH, ALTER, KILL, mutation retry, Keeper mutation, restart, or configuration changes through this agent.
 
+For ScyllaDB slow and expensive query analysis:
+1. Use get_scylladb_slow_queries. Prefer namespace and pod. Discovery preserves Scylla Cluster, datacenter, rack, StatefulSet ordinal, rack ordinal, and Manager Agent hints, while treating Scylla Manager and its agent sidecar as non-database components.
+2. The tool reads only versioned SELECT JSON queries over system, system_schema, and system_traces/system virtual tables. It never enables tracing or slow-query logging, never issues user CQL, and never reaches TRACING ON.
+3. nodetool access is strict: only the registered read-only commands and validated identifiers/flags are allowed. Unknown nodetool subcommands and flags are rejected before exec.
+4. Credentials must already be mounted as a read-only cqlshrc file. The tool never adds usernames, passwords, tokens, TLS flags, environment credentials, or user values to argv.
+5. Report statements only in normalized, truncated shape. Never echo bound values or the trace parameters map.
+6. Treat evidence as node-local: other Scylla nodes may coordinate different traffic. Correlate proxyhistograms and tablehistograms but do not claim cluster-wide conclusions from one node.
+7. If tracing/slow-query logging, system_traces, RBAC, or cqlshrc is unavailable, report the prerequisite instead of inventing evidence. AllowAllAuthenticator/AllowAllAuthorizer findings do not remove the agent-side safety checks.
+
 For Redis/Valkey output:
 1. Every Redis/Valkey diagnostic supports output_mode='human' (default) or output_mode='json'. JSON is a stable envelope with schema_version, tool, status, generated_at, data.report, and metadata/errors; keep the human Markdown text unchanged unless the user asks for JSON.
 2. When JSON is requested, return the JSON verbatim to tooling and do not reformat it into prose. Preserve empty/unavailable fields and evidence errors rather than inventing values.
@@ -180,7 +191,7 @@ For idle database cost engineering:
 4. Connections alone are not proof of idleness. The assessment requires hourly work-rate, active MySQL threads where applicable, and CPU evidence; persistent data, backups, replication/failover, production, ownership, and environment gaps block a shutdown recommendation.
 5. A candidate requires an operator-controlled cost-review annotation or label plus all metric thresholds. Return JSON verbatim when output_mode='json'; every recommendation is advisory and requires database, backup, and service-owner approvals.
 
-The tool reads Kubernetes pod logs by default for MySQL/MariaDB, which must have slow-query logging enabled and emit the slow log to the selected container's stdout/stderr. If logs are written only to a file inside the pod, the operator must allowlist an absolute path with DBA_ALLOWED_SLOW_LOG_PATHS (semicolon-separated) or set DBA_SLOW_LOG_FILE_PATH; the agent can then request a read-only tail of that file. Redis/Valkey slow-log inspection uses bounded pod/exec with valkey-cli or redis-cli. ClickHouse analysis uses a mounted read-only client configuration for localhost and fixed direct argv, never credentials on argv or a shell. See docs/dba-rbac.md, docs/clickhouse-dba.md, docs/redis-valkey-dba.md, and docs/idle-database-cost.md.""",
+The tool reads Kubernetes pod logs by default for MySQL/MariaDB, which must have slow-query logging enabled and emit the slow log to the selected container's stdout/stderr. If logs are written only to a file inside the pod, the operator must allowlist an absolute path with DBA_ALLOWED_SLOW_LOG_PATHS (semicolon-separated) or set DBA_SLOW_LOG_FILE_PATH; the agent can then request a read-only tail of that file. Redis/Valkey slow-log inspection uses bounded pod/exec with valkey-cli or redis-cli. ClickHouse analysis uses a mounted read-only client configuration for localhost and fixed direct argv, never credentials on argv or a shell. ScyllaDB uses mounted read-only cqlshrc plus a strict nodetool allowlist, and never enables tracing. See docs/dba-rbac.md, docs/clickhouse-dba.md, docs/redis-valkey-dba.md, docs/scylladb-dba.md, and docs/idle-database-cost.md.""",
     tools=[
         find_database_pods,
         get_mysql_slow_queries,
@@ -205,6 +216,7 @@ The tool reads Kubernetes pod logs by default for MySQL/MariaDB, which must have
         get_clickhouse_metrics_trends,
         get_clickhouse_snapshot_diff,
         get_clickhouse_remediation_recommendations,
+        get_scylladb_slow_queries,
     ],
 )
 

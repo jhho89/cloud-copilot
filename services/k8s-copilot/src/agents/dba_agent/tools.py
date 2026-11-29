@@ -28,6 +28,13 @@ from .clickhouse import (
     _clickhouse_topology_hints,
 )
 from .clickhouse import _CLICKHOUSE_KEEPER_DATABASE_TYPES
+from .scylla import (
+    _SCYLLA_DATABASE_TYPES,
+    _scylladb_manager_agent_sidecars,
+    _scylladb_pod_kind,
+    _scylladb_resource_access,
+    _scylladb_topology_hints,
+)
 
 
 _AUDIT_LOGGER = logging.getLogger("cloud_copilot.dba_agent")
@@ -224,10 +231,16 @@ def find_database_pods(
     app.kubernetes.io/name=mysql or app=mysql.
     """
     db_type = db_type.lower()
-    if db_type not in {"mysql", "mariadb", *_REDIS_DATABASE_TYPES, *_CLICKHOUSE_DATABASE_TYPES}:
+    if db_type not in {
+        "mysql",
+        "mariadb",
+        *_REDIS_DATABASE_TYPES,
+        *_CLICKHOUSE_DATABASE_TYPES,
+        *_SCYLLA_DATABASE_TYPES,
+    }:
         return (
             "Unsupported database type. This tool supports mysql, mariadb, redis, valkey, "
-            "clickhouse, clickhouse-keeper, and keeper."
+            "clickhouse, clickhouse-keeper, keeper, scylladb, and scylla."
         )
 
     try:
@@ -244,16 +257,25 @@ def find_database_pods(
         return f"Error discovering {db_type} pods: {exc}"
 
     matches = []
+    manager_lines: list[str] = []
+    scylla_namespaces: set[str] = set()
     for pod in pod_list.items:
         labels = pod.metadata.labels or {}
         container_values = []
         for container in pod.spec.containers or []:
             container_values.extend([container.name or "", container.image or ""])
         haystack = _pod_identity(pod)
+        scylla_kind = _scylladb_pod_kind(pod) if db_type in _SCYLLA_DATABASE_TYPES else ""
         if db_type in _CLICKHOUSE_KEEPER_DATABASE_TYPES and "keeper" in haystack:
             should_match = True
         elif db_type == "clickhouse" and _clickhouse_pod_kind(pod) == "clickhouse":
             should_match = True
+        elif db_type in _SCYLLA_DATABASE_TYPES:
+            should_match = scylla_kind == "database"
+            if scylla_kind == "manager":
+                manager_hints = _scylladb_topology_hints(pod)
+                manager_prefix = "scylla-manager-deployment" if "deployment" in manager_hints else "scylla-manager-pod"
+                manager_lines.append(f"{manager_prefix}={pod.metadata.namespace}/{pod.metadata.name}")
         else:
             should_match = db_type not in _CLICKHOUSE_DATABASE_TYPES and db_type in haystack
         if should_match:
@@ -282,18 +304,51 @@ def find_database_pods(
                         topology_parts.append(f"{key}={topology[key]}")
                 if topology_parts:
                     description += f"; {', '.join(topology_parts)}"
+            elif db_type in _SCYLLA_DATABASE_TYPES:
+                topology = _scylladb_topology_hints(pod)
+                ordered_keys = [
+                    "statefulset",
+                    "ordinal",
+                    "cluster",
+                    "datacenter",
+                    "rack",
+                    "rack_ordinal",
+                    "app_name",
+                    "component",
+                    "instance",
+                    "part_of",
+                ]
+                topology_parts = [f"{key}={topology[key]}" for key in ordered_keys if key in topology]
+                if topology_parts:
+                    description += f"; {', '.join(topology_parts)}"
+                sidecars = _scylladb_manager_agent_sidecars(pod)
+                if sidecars:
+                    description += f"; manager-agent-sidecar={','.join(sidecars)}"
+                scylla_namespaces.add(pod.metadata.namespace)
             description += ")"
             matches.append(description)
 
-    installation_lines, installation_errors = _clickhouse_installation_access(
-        v1,
-        db_type,
-        namespace,
-        installation_name,
-        {item.metadata.namespace for item in pod_list.items},
-    )
-    matches.extend(installation_lines)
-    matches.extend(installation_errors)
+    if db_type in _SCYLLA_DATABASE_TYPES:
+        installation_lines, installation_errors = _scylladb_resource_access(
+            v1,
+            namespace,
+            installation_name,
+            scylla_namespaces,
+        )
+        matches.extend(installation_lines)
+        matches.extend(installation_errors)
+        matches.extend(manager_lines)
+
+    if db_type in _CLICKHOUSE_DATABASE_TYPES:
+        installation_lines, installation_errors = _clickhouse_installation_access(
+            v1,
+            db_type,
+            namespace,
+            installation_name,
+            {item.metadata.namespace for item in pod_list.items},
+        )
+        matches.extend(installation_lines)
+        matches.extend(installation_errors)
 
     if not matches:
         selector = f" and label selector {label_selector!r}" if label_selector else ""
@@ -301,6 +356,8 @@ def find_database_pods(
         result = f"No {db_type} pods found {scope}{selector}. Try find_database_pods with a label_selector."
         if installation_lines or installation_errors:
             result += "\n" + "\n".join([*installation_lines, *installation_errors])
+        if manager_lines:
+            result += "\n" + "\n".join(manager_lines)
         return result
 
     return "\n".join(matches)
