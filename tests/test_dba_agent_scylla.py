@@ -202,6 +202,7 @@ def test_scylla_nodetool_allowlist_rejects_unsafe_commands(argv: list[str]) -> N
     "argv",
     [
         ["nodetool", "status"],
+        ["nodetool", "toppartitions", "--duration=5000", "keyspace", "table"],
         ["scylla", "nodetool", "tablestats", "keyspace.table"],
         ["nodetool", "getendpoints", "keyspace", "table"],
     ],
@@ -428,3 +429,254 @@ def test_scylla_json_output_is_stable_and_errors_are_redacted(monkeypatch) -> No
     assert payload["status"] == "error"
     assert "password=secret" not in payload["errors"][0]
     assert "password=<redacted>" in payload["errors"][0]
+
+
+def test_get_scylladb_compaction_report_is_readonly_and_advisory(monkeypatch) -> None:
+    pod = _pod("scylla-0", labels={"scylla/datacenter": "dc1", "scylla/cluster": "prod"})
+    manager = _pod(
+        "scylla-manager-0",
+        namespace="scylla-manager",
+        labels={"app.kubernetes.io/name": "scylla-manager"},
+        containers=[("scylla-manager", "scylladb/scylla-manager:3.5")],
+        owner="scylla-manager",
+        owner_kind="Deployment",
+    )
+    nodetool_calls: list[list[str]] = []
+
+    def fake_nodetool(_namespace, _pod_name, argv, container=None, timeout_seconds=45):
+        nodetool_calls.append(list(argv))
+        command = argv[1]
+        if command == "compactionstats":
+            return "id comp type keyspace table completed total unit progress\n1 compaction ks users 60 100 bytes 60%\nPending tasks: 25"
+        if command == "getcompactionthroughput":
+            return "32"
+        if command == "compactionhistory":
+            return "Command Keyspace Table completed total\ncompaction ks users 1000 500"
+        if command == "tablestats":
+            return "Table: ks.users\nSSTable count: 3\nSpace used (live): 1 GiB\nTombstones: 12000"
+        if command == "tablehistograms":
+            return "Percentile Read Latency Write Latency SSTables SSTables per read\n50% 1ms 2ms 3 4"
+        if command == "listsnapshots":
+            return "Snapshot name Keyspace Table Created Size\nnightly ks users 2026-01-01T00:00:00Z 2 GiB"
+        raise AssertionError(command)
+
+    def fake_query(_namespace, _pod_name, template_id, params=None, container=None, operation="", request_timeout=30):
+        if template_id == "scylladb_compaction_history.v1":
+            return [
+                {
+                    "keyspace_name": "ks",
+                    "columnfamily_name": "users",
+                    "bytes_in": 1200,
+                    "bytes_out": 800,
+                    "started_at": "2026-01-01T00:00:00Z",
+                }
+            ], ""
+        if template_id == "scylladb_table_options.v1":
+            assert params == {"keyspace": "ks", "table": "users"}
+            return [
+                {
+                    "keyspace_name": "ks",
+                    "table_name": "users",
+                    "options": {"gc_grace_seconds": "90000"},
+                    "compaction": {"class": "SizeTieredCompactionStrategy"},
+                    "compression": {"class": "LZ4Compressor"},
+                }
+            ], ""
+        raise AssertionError(template_id)
+
+    monkeypatch.setattr(tools, "_load_kubernetes_client", lambda: object())
+    monkeypatch.setattr(scylla, "_scylladb_pod_candidates", lambda *_args, **_kwargs: [pod])
+    monkeypatch.setattr(scylla, "_scylladb_manager_pod_candidates", lambda *_args, **_kwargs: [manager])
+    monkeypatch.setattr(scylla, "_run_nodetool", fake_nodetool)
+    monkeypatch.setattr(scylla, "_run_cql_template", fake_query)
+    monkeypatch.setattr(
+        scylla,
+        "_run_sctool",
+        lambda _ns, _pod, command, container=None, timeout_seconds=30: "status: healthy" if command[1] == "status" else "task: repair",
+    )
+
+    result = scylla.get_scylladb_compaction_report(namespace="scylla", pod="scylla-0", keyspace="ks", table="users")
+
+    assert "pending=25" in result
+    assert "active=1" in result
+    assert "1.50x" in result
+    assert "SSTables=3" in result
+    assert "SSTables per read" in result
+    assert "gc_grace_seconds=90000" in result
+    assert "sctool status" in result
+    assert "nightly" in result
+    assert "Undated non-empty snapshots" not in result
+    assert "No compaction, repair, snapshot, configuration, data, or Kubernetes state was changed" in result
+    assert any(argv[1] == "getcompactionthroughput" for argv in nodetool_calls)
+    assert all(argv[1] not in {"repair", "cleanup", "clearsnapshot", "compact"} for argv in nodetool_calls)
+
+
+def test_sctool_views_are_strictly_readonly() -> None:
+    assert scylla._run_sctool.__doc__ is not None
+    with pytest.raises(scylla.ScyllaNodetoolNotAllowlistedError):
+        scylla._run_sctool("scylla-manager", "manager-0", ["sctool", "task", "create"])
+    with pytest.raises(scylla.ScyllaNodetoolNotAllowlistedError):
+        scylla._run_sctool("scylla-manager", "manager-0", ["sctool", "status", "extra"])
+
+
+def test_get_scylladb_resource_report_hashes_keys_and_reports_tuning(monkeypatch) -> None:
+    pod = _pod("scylla-0", labels={"scylla/datacenter": "dc1"})
+    pod.spec.containers[0].resources = SimpleNamespace(
+        requests={"cpu": "4", "memory": "32Gi"}, limits={"cpu": "4", "memory": "32Gi"}
+    )
+    pod.spec.containers[0].args = ["--smp=4", "--cpuset=0-3"]
+    pod.spec.containers[0].volume_mounts = [SimpleNamespace(name="data", mount_path="/var/lib/scylla")]
+    pod.spec.volumes = [SimpleNamespace(name="data", persistent_volume_claim=SimpleNamespace(claim_name="scylla-data"))]
+    pod.metadata.annotations = {"prometheus.io/scrape": "true", "prometheus.io/port": "9180"}
+
+    class KubeApi:
+        def read_namespaced_persistent_volume_claim(self, **_kwargs):
+            return SimpleNamespace(
+                status=SimpleNamespace(capacity={"storage": "100Gi"}),
+                spec=SimpleNamespace(storage_class_name="gp3"),
+            )
+
+    def fake_nodetool(_namespace, _pod_name, argv, container=None, timeout_seconds=45):
+        assert argv[1] == "info"
+        return "Load : 10 GB\nHeap Memory (MB) : 2048"
+
+    def fake_query(_namespace, _pod_name, template_id, params=None, container=None, operation="", request_timeout=30):
+        if template_id == "scylladb_memory.v1":
+            return [{"shard": 0, "used": 1000, "allocation_failure": 1}], ""
+        if template_id == "scylladb_io_queue.v1":
+            return [{"shard": 0, "delay": 20, "bandwidth": 500}], ""
+        if template_id == "scylladb_scheduler_groups.v1":
+            return [{"group": "main", "runtime": 10, "shares": 1000}], ""
+        if template_id == "scylladb_reactor_utilization.v1":
+            return [{"shard": 0, "utilization": 92}], ""
+        if template_id == "scylladb_cache_stats.v1":
+            return [{"hits": 90, "misses": 10}], ""
+        if template_id == "scylladb_large_partitions.v1":
+            return [{"keyspace_name": "ks", "table_name": "users", "partition_key": "raw-secret-key", "partition_size": 99999, "rows": 1000}], ""
+        raise AssertionError(template_id)
+
+    monkeypatch.setattr(tools, "_load_kubernetes_client", lambda: KubeApi())
+    monkeypatch.setattr(scylla, "_scylladb_pod_candidates", lambda *_args, **_kwargs: [pod])
+    monkeypatch.setattr(scylla, "_run_nodetool", fake_nodetool)
+    monkeypatch.setattr(scylla, "_run_cql_template", fake_query)
+    monkeypatch.setattr(tools, "_pod_exec", lambda *_args, **_kwargs: "/dev/sdb 10 5 5 50% /var/lib/scylla")
+
+    result = scylla.get_scylladb_resource_report(namespace="scylla", pod="scylla-0")
+
+    assert "Guaranteed candidates" in result
+    assert "CPU pinning=present" in result
+    assert "reactor evidence: 1 rows" in result
+    assert "Reactor shard=0; utilization=92." in result
+    assert "Scheduler group=main; runtime=10" in result
+    assert "Cache hit rate: 90.0%" in result
+    assert "used=5" in result
+    assert "storage_class=gp3" in result
+    assert "partition=hash:" in result
+    assert "raw-secret-key" not in result
+    assert "shard(s) above 90%" in result
+    assert "No tuning, resource, restart, compaction, data, or Kubernetes state was changed" in result
+
+
+def test_analyze_scylladb_partitions_bounds_sample_and_hashes_keys(monkeypatch) -> None:
+    pod = _pod("scylla-0")
+
+    def fake_nodetool(_namespace, _pod_name, argv, container=None, timeout_seconds=45):
+        assert argv == [
+            "nodetool",
+            "toppartitions",
+            "--duration=60000",
+            "ks",
+            "users",
+        ]
+        assert timeout_seconds == 70
+        return "Partition Key Write Count Read Count\nsecret-key 100 10"
+
+    def fake_query(_namespace, _pod_name, template_id, params=None, container=None, operation="", request_timeout=30):
+        assert template_id == "scylladb_large_partitions.v1"
+        return [{"keyspace_name": "ks", "table_name": "users", "partition_key": "raw-key", "partition_size": 12345, "rows": 10}], ""
+
+    monkeypatch.setattr(tools, "_load_kubernetes_client", lambda: object())
+    monkeypatch.setattr(scylla, "_scylladb_pod_candidates", lambda *_args, **_kwargs: [pod])
+    monkeypatch.setattr(scylla, "_run_nodetool", fake_nodetool)
+    monkeypatch.setattr(scylla, "_run_cql_template", fake_query)
+
+    result = scylla.analyze_scylladb_partitions(namespace="scylla", pod="scylla-0", keyspace="ks", table="users", duration_seconds=999)
+
+    assert "Sample duration: 60 seconds" in result
+    assert "secret-key" not in result
+    assert "raw-key" not in result
+    assert "partition_hint=hash:" in result
+    assert "partition=hash:" in result
+    assert "No data, compaction, repair, or Kubernetes state was changed" in result
+
+
+def test_analyze_scylladb_partitions_reports_missing_table_target(monkeypatch) -> None:
+    pod = _pod("scylla-0")
+
+    def fake_query(*_args, **_kwargs):
+        return [], ""
+
+    monkeypatch.setattr(tools, "_load_kubernetes_client", lambda: object())
+    monkeypatch.setattr(scylla, "_scylladb_pod_candidates", lambda *_args, **_kwargs: [pod])
+    monkeypatch.setattr(scylla, "_run_cql_template", fake_query)
+
+    result = scylla.analyze_scylladb_partitions(namespace="scylla", pod="scylla-0")
+
+    assert "toppartitions requires keyspace and table" in result
+    assert "No data, compaction, repair, or Kubernetes state was changed" in result
+
+
+def test_scylla_forensics_json_envelope_is_stable(monkeypatch) -> None:
+    pod = _pod("scylla-0")
+    monkeypatch.setattr(tools, "_load_kubernetes_client", lambda: object())
+    monkeypatch.setattr(scylla, "_scylladb_pod_candidates", lambda *_args, **_kwargs: [pod])
+    monkeypatch.setattr(scylla, "_scylladb_manager_pod_candidates", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(scylla, "_run_nodetool", lambda *_args, **_kwargs: "")
+    monkeypatch.setattr(scylla, "_run_cql_template", lambda *_args, **_kwargs: ([], ""))
+
+    result = scylla.get_scylladb_compaction_report(namespace="scylla", pod="scylla-0", output_mode="json")
+    payload = json.loads(result)
+
+    assert payload["schema_version"] == "cloud-copilot.dba.scylladb.v1"
+    assert payload["tool"] == "get_scylladb_compaction_report"
+    assert payload["status"] == "ok"
+    assert payload["data"]["format"] == "markdown"
+
+
+def test_scylladb_forensics_parse_java_and_native_nodetool_output() -> None:
+    java_active, pending = scylla._scylladb_parse_compactionstats(
+        "id comp type ks t completed total unit progress\n"
+        "1 compaction ks users 10 20 bytes 50%\n"
+        "Pending tasks: 4"
+    )
+    assert java_active[0]["target"] == "ks.users"
+    assert java_active[0]["completed"] == 10.0
+    assert pending == 4
+
+    native = scylla._scylladb_evidence_rows(
+        "shard\tutilization\tqueue_delay\n0\t92\t3"
+    )
+    assert native[0]["field_0"] == "shard"
+    assert native[1]["field_1"] == "92"
+
+
+def test_get_scylladb_compaction_report_reports_missing_table(monkeypatch) -> None:
+    pod = _pod("scylla-0")
+
+    def fake_query(_namespace, _pod_name, template_id, params=None, container=None, operation="", request_timeout=30):
+        if template_id == "scylladb_compaction_history.v1":
+            return [], ""
+        if template_id == "scylladb_table_options.v1":
+            return [], ""
+        raise AssertionError(template_id)
+
+    monkeypatch.setattr(tools, "_load_kubernetes_client", lambda: object())
+    monkeypatch.setattr(scylla, "_scylladb_pod_candidates", lambda *_args, **_kwargs: [pod])
+    monkeypatch.setattr(scylla, "_scylladb_manager_pod_candidates", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(scylla, "_run_nodetool", lambda *_args, **_kwargs: "")
+    monkeypatch.setattr(scylla, "_run_cql_template", fake_query)
+
+    result = scylla.get_scylladb_compaction_report(namespace="scylla", pod="scylla-0", keyspace="ks", table="missing")
+
+    assert "ks.missing was not visible" in result
+    assert "No changes were made; this analysis is advisory only." in result

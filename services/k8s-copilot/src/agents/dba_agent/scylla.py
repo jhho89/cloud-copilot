@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import uuid
@@ -17,6 +18,9 @@ _SCYLLA_MAX_LIMIT = 100
 _SCYLLA_TRACE_ROW_LIMIT = 500
 _SCYLLA_STATEMENT_TEXT_LIMIT = 320
 _SCYLLA_HISTOGRAM_TABLES = 3
+_SCYLLA_EVIDENCE_ROW_LIMIT = 200
+_SCYLLA_PARTITION_ROW_LIMIT = 50
+_SCYLLA_HASH_KEY_LIMIT = 16
 _SCYLLA_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?$")
 _SCYLLA_SECRET_TEXT_RE = re.compile(
     r"(?i)\b(password|passwd|secret|token|credential|authorization|api[_-]?key)\s*[:=]\s*[^,;\s]+"
@@ -129,6 +133,7 @@ _register_nodetool("compactionstats", flags=frozenset({"-H"}))
 _register_nodetool("compactionhistory")
 _register_nodetool("netstats", flags=frozenset({"-H"}))
 _register_nodetool("listsnapshots")
+_register_nodetool("toppartitions", targets=2, flags=frozenset({"--duration"}), flag_values={"--duration": re.compile(r"\d+")})
 _register_nodetool("viewbuildstatus", targets=1)
 _register_nodetool("describering", targets=1)
 _register_nodetool("getendpoints", targets=2)
@@ -151,6 +156,12 @@ _SCYLLA_ALLOWED_CQL_TARGETS = {
     "system.large_partitions",
     "system.large_rows",
     "system.large_cells",
+    "system.compaction_history",
+    "system.scylla_memory",
+    "system.scylla_io_queue",
+    "system.scylla_scheduler_groups",
+    "system.scylla_reactor_utilization",
+    "system.scylla_cache_stats",
 }
 _SCYLLA_DATA_MODEL_ROW_LIMIT = 100
 
@@ -334,6 +345,63 @@ _register_cql_template(
         "Read coordinator metadata for one traced session.",
         "SELECT JSON * FROM system_traces.sessions WHERE session_id = {session_id} LIMIT 1",
         required_params=("session_id",),
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_compaction_history.v1",
+        1,
+        "Read a bounded sample of local compaction history.",
+        "SELECT JSON keyspace_name, columnfamily_name, started_at, ended_at, bytes_in, bytes_out, rows_merged FROM system.compaction_history LIMIT 200",
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_table_options.v1",
+        1,
+        "Read selected table options, compaction, and compression metadata.",
+        "SELECT JSON keyspace_name, table_name, options, compaction, compression FROM system_schema.tables WHERE keyspace_name = {keyspace} AND table_name = {table} LIMIT 1",
+        required_params=("keyspace", "table"),
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_memory.v1",
+        1,
+        "Read bounded Scylla memory virtual-table evidence.",
+        "SELECT JSON * FROM system.scylla_memory LIMIT 64",
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_io_queue.v1",
+        1,
+        "Read bounded Scylla I/O-queue virtual-table evidence.",
+        "SELECT JSON * FROM system.scylla_io_queue LIMIT 64",
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_scheduler_groups.v1",
+        1,
+        "Read bounded scheduler-group virtual-table evidence.",
+        "SELECT JSON * FROM system.scylla_scheduler_groups LIMIT 64",
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_reactor_utilization.v1",
+        1,
+        "Read bounded per-shard reactor-utilization evidence.",
+        "SELECT JSON * FROM system.scylla_reactor_utilization LIMIT 64",
+    )
+)
+_register_cql_template(
+    ScyllaCQLTemplate(
+        "scylladb_cache_stats.v1",
+        1,
+        "Read bounded cache virtual-table evidence.",
+        "SELECT JSON * FROM system.scylla_cache_stats LIMIT 64",
     )
 )
 _register_cql_template(
@@ -617,15 +685,22 @@ def _validate_nodetool(argv: list[str]) -> list[str]:
     flag_values = spec["flag_values"]
     for argument in arguments:
         if argument.startswith("-"):
-            if argument not in spec["flags"]:
+            flag = argument.split("=", 1)[0]
+            value = argument.split("=", 1)[1] if "=" in argument else None
+            if flag not in spec["flags"] or ("=" in argument) != (flag in spec["flag_values"]):
                 raise ScyllaNodetoolNotAllowlistedError(
                     f"nodetool flag {argument!r} is not allowlisted for {command}."
                 )
-            flags.add(argument)
+            flags.add(flag)
         else:
             targets.append(argument)
     for flag, value_pattern in flag_values.items():
-        if flag in flags and any(not value_pattern.fullmatch(value) for value in targets):
+        values = [
+            argument.split("=", 1)[1]
+            for argument in arguments
+            if argument.startswith(f"{flag}=")
+        ]
+        if any(not value_pattern.fullmatch(value) for value in values):
             raise ScyllaNodetoolNotAllowlistedError(f"Invalid value for nodetool {command} {flag}.")
     target_count = len(targets)
     if target_count < spec["targets"] or target_count > spec["max_targets"]:
@@ -1156,6 +1231,849 @@ def _scylladb_local_metadata(
         }
     except Exception as exc:
         return {"error": _scylladb_redacted_text(exc, 160)}
+
+
+def _scylladb_hash_partition_key(value: object) -> str:
+    """Return a bounded salt-free fingerprint; raw partition keys are never emitted."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:_SCYLLA_HASH_KEY_LIMIT]
+    return f"hash:{digest}"
+
+
+def _scylladb_evidence_rows(output: object, limit: int = _SCYLLA_EVIDENCE_ROW_LIMIT) -> list[dict[str, Any]]:
+    """Parse selected line-oriented diagnostic output without returning raw command text."""
+    rows: list[dict[str, Any]] = []
+    for raw_line in str(output or "").splitlines():
+        line = raw_line.strip()
+        if not line or set(line) <= {"-", "=", " ", "|", "+"}:
+            continue
+        fields = [field.strip() for field in re.split(r"\s+|\t|\s*\|\s*", line) if field.strip()]
+        if len(fields) < 3:
+            continue
+        rows.append(dict(zip([f"field_{index}" for index in range(len(fields))], fields, strict=False)))
+        if len(rows) >= limit:
+            break
+    return rows
+
+
+def _scylladb_parse_compactionstats(output: object) -> tuple[list[dict[str, Any]], int]:
+    rows = _scylladb_evidence_rows(output)
+    active: list[dict[str, Any]] = []
+    for row in rows[:30]:
+        values = list(row.values())
+        if len(values) < 6:
+            continue
+        if values[0].lower() == "id" or values[1].lower() == "comp":
+            continue
+        target_index = 2 if len(values) > 3 else 1
+        numeric_fields = [
+            _scylladb_number(value)
+            for value in values[target_index:]
+            if _scylladb_number(value) is not None
+        ]
+        completed = numeric_fields[0] if len(numeric_fields) >= 1 else None
+        total = numeric_fields[1] if len(numeric_fields) >= 2 else None
+        active.append(
+            {
+                "id": values[0][:24],
+                "type": values[1][:48],
+                "target": f"{values[2]}.{values[3]}" if len(values) > 4 else values[2],
+                "completed": completed,
+                "total": total,
+            }
+        )
+    pending = 0
+    match = re.search(r"(?i)pending[^\n]{0,40}?(\d+)", str(output or ""))
+    if match:
+        pending = int(match.group(1))
+    return active[:20], pending
+
+
+def _scylladb_parse_tablestats(output: object, keyspace: str, table: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    wanted = {
+        "sstable_count": r"(?i)^(?:SSTable|sstables?)\s+count\s*[:=]\s*(\S+)",
+        "space_used_live": r"(?i)^Space used \(live\)[^:]*:\s*(\S+)",
+        "space_used_snapshot": r"(?i)^Space used by snapshots[^:]*:\s*(\S+)",
+        "tombstones": r"(?i)^.*(?:tombstone|dropped)\w*[^:]*:\s*(\S+)",
+    }
+    for name, pattern in wanted.items():
+        for line in str(output or "").splitlines():
+            match = re.match(pattern, line.strip())
+            if match:
+                result[name] = match.group(1)[:64]
+                break
+    if not any(name in result for name in ("sstable_count", "space_used_live", "tombstones")):
+        rows = _scylladb_evidence_rows(output, 20)
+        for row in rows:
+            if keyspace and table and f"{keyspace}.{table}" in " ".join(row.values()).lower():
+                result["tablestats_row"] = _scylladb_redacted_text(json.dumps(row, sort_keys=True), 320)
+                break
+    return result
+
+
+def _scylladb_parse_tablehistograms(output: object) -> list[dict[str, str]]:
+    lines = [line.split() for line in str(output or "").splitlines() if line.strip()]
+    if len(lines) < 2 or not lines[0]:
+        return []
+    header = lines[0]
+    result: list[dict[str, str]] = []
+    sstables_per_read = "SSTables" in header and "per" in header and "read" in header
+    for fields in lines[1:6]:
+        if sstables_per_read:
+            result.append({"SSTables per read": fields[-1][:64]})
+        else:
+            result.append(
+                {
+                    header[index][:48]: value[:64]
+                    for index, value in enumerate(fields)
+                    if index < len(header)
+                }
+            )
+    return result
+
+
+def _scylladb_parse_snapshots(output: object) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    for raw_line in str(output or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.lower().startswith(("snapshot name", "there are", "total true")):
+            continue
+        fields = [field.strip() for field in re.split(r"\s+|\t", line) if field.strip()]
+        if len(fields) < 3:
+            continue
+        timestamp = ""
+        for field in fields:
+            parsed = _scylladb_timestamp(field)
+            if parsed:
+                timestamp = parsed.isoformat()
+                break
+        rows.append({"snapshot": fields[0][:80], "size": fields[-1][:32], "created_at": timestamp})
+        if len(rows) >= 20:
+            break
+    return rows
+
+
+def _scylladb_manager_pod_candidates(v1: Any, namespace: Optional[str]) -> list[Any]:
+    if namespace:
+        response = v1.list_namespaced_pod(namespace=namespace)
+    else:
+        response = v1.list_pod_for_all_namespaces()
+    return [pod for pod in getattr(response, "items", []) if _scylladb_pod_kind(pod) == "manager"]
+
+
+def _run_sctool(
+    namespace: str,
+    pod_name: str,
+    command: list[str],
+    container: Optional[str] = None,
+    timeout_seconds: int = 30,
+) -> str:
+    """Run one fixed, read-only sctool view through direct argv."""
+    from .tools import _pod_exec
+
+    if command[:1] != ["sctool"] or command[1] not in {"status", "tasks", "progress"} or len(command) != 2:
+        raise ScyllaNodetoolNotAllowlistedError("Only read-only sctool status, tasks, and progress views are accepted.")
+    return _pod_exec(
+        namespace,
+        pod_name,
+        command,
+        container,
+        "scylladb_sctool_readonly",
+        timeout_seconds=max(1, min(120, int(timeout_seconds))),
+    )
+
+
+def _scylladb_repair_evidence(namespace: str, container: Optional[str]) -> tuple[list[str], list[str]]:
+    lines: list[str] = []
+    errors: list[str] = []
+    try:
+        from .tools import _load_kubernetes_client
+
+        v1 = _load_kubernetes_client()
+        managers = _scylladb_manager_pod_candidates(v1, namespace)
+    except Exception as exc:
+        return [], [f"Scylla Manager discovery unavailable: {_scylladb_redacted_text(exc, 160)}"]
+    if not managers:
+        return [], []
+    manager = managers[0]
+    manager_namespace = str(getattr(getattr(manager, "metadata", None), "namespace", "") or "")
+    manager_pod = str(getattr(getattr(manager, "metadata", None), "name", "") or "")
+    label = f"{manager_namespace}/{manager_pod}"
+    try:
+        lines.append(f"- Manager: {label}.")
+        for subcommand in ("status", "tasks", "progress"):
+            try:
+                output = _run_sctool(
+                    manager_namespace,
+                    manager_pod,
+                    ["sctool", subcommand],
+                    container=container,
+                )
+                rows = _scylladb_evidence_rows(output, 10)
+                lines.append(f"- sctool {subcommand}: {_scylladb_redacted_text(json.dumps(rows), 800)}")
+            except Exception as exc:
+                errors.append(f"{label}: sctool {subcommand} unavailable: {_scylladb_redacted_text(exc, 160)}")
+    except Exception as exc:
+        errors.append(f"{label}: Scylla Manager views unavailable: {_scylladb_redacted_text(exc, 160)}")
+    return lines, errors
+
+
+def _scylladb_collect_command_evidence(
+    namespace: str,
+    pod_name: str,
+    command: list[str],
+    *,
+    container: Optional[str],
+    label: str,
+    errors: list[str],
+) -> str:
+    try:
+        return _run_nodetool(namespace, pod_name, command, container, timeout_seconds=60)
+    except Exception as exc:
+        errors.append(f"{label}: nodetool {' '.join(command[1:])} unavailable: {_scylladb_redacted_text(exc, 160)}")
+        return ""
+
+
+def get_scylladb_compaction_report(
+    namespace: Optional[str] = None,
+    pod: Optional[str] = None,
+    keyspace: Optional[str] = None,
+    table: Optional[str] = None,
+    output_mode: str = "human",
+    *,
+    container: Optional[str] = None,
+    label_selector: Optional[str] = None,
+) -> str:
+    """Analyze compaction, tombstone, repair, and snapshot health read-only."""
+    tool = "get_scylladb_compaction_report"
+    mode = "human"
+    try:
+        mode = _scylladb_output_mode(output_mode)
+        if table and not keyspace:
+            raise ValueError("A keyspace is required when table is specified.")
+        if keyspace and not _SCYLLA_IDENTIFIER_RE.fullmatch(keyspace):
+            raise ValueError("keyspace must be a valid identifier.")
+        if table and not _SCYLLA_IDENTIFIER_RE.fullmatch(table):
+            raise ValueError("table must be a valid identifier.")
+        from .tools import _load_kubernetes_client
+
+        v1 = _load_kubernetes_client()
+        pods = _scylladb_pod_candidates(v1, namespace, pod, label_selector)
+    except Exception as exc:
+        return _scylladb_tool_error(tool, f"Error preparing ScyllaDB compaction analysis: {exc}", mode)
+    if not pods:
+        return _scylladb_tool_error(
+            tool,
+            "No ScyllaDB database node pods found. Use find_database_pods with 'scylladb' to confirm labels.",
+            mode,
+        )
+
+    sections: list[str] = []
+    errors: list[str] = []
+    for pod_item in pods[:8]:
+        target_namespace = str(getattr(getattr(pod_item, "metadata", None), "namespace", "") or "")
+        target_pod = str(getattr(getattr(pod_item, "metadata", None), "name", "") or "")
+        label = f"{target_namespace}/{target_pod}"
+        try:
+            compstats_output = _scylladb_collect_command_evidence(
+                target_namespace,
+                target_pod,
+                ["nodetool", "compactionstats", "-H"],
+                container=container,
+                label=label,
+                errors=errors,
+            )
+            active_compactions, pending = _scylladb_parse_compactionstats(compstats_output)
+            throughput_output = _scylladb_collect_command_evidence(
+                target_namespace,
+                target_pod,
+                ["nodetool", "getcompactionthroughput"],
+                container=container,
+                label=label,
+                errors=errors,
+            )
+            history_output = _scylladb_collect_command_evidence(
+                target_namespace,
+                target_pod,
+                ["nodetool", "compactionhistory"],
+                container=container,
+                label=label,
+                errors=errors,
+            )
+            tablestats_output = ""
+            if keyspace and table:
+                tablestats_output = _scylladb_collect_command_evidence(
+                    target_namespace,
+                    target_pod,
+                    ["nodetool", "tablestats", f"{keyspace}.{table}"],
+                    container=container,
+                    label=label,
+                    errors=errors,
+                )
+                histogram_output = _scylladb_collect_command_evidence(
+                    target_namespace,
+                    target_pod,
+                    ["nodetool", "tablehistograms", f"{keyspace}.{table}"],
+                    container=container,
+                    label=label,
+                    errors=errors,
+                )
+            else:
+                histogram_output = ""
+            snapshot_rows = []
+            snapshot_output = _scylladb_collect_command_evidence(
+                target_namespace,
+                target_pod,
+                ["nodetool", "listsnapshots"],
+                container=container,
+                label=label,
+                errors=errors,
+            )
+            if snapshot_output:
+                snapshot_rows = _scylladb_parse_snapshots(snapshot_output)
+
+            history_rows: list[dict[str, Any]] = []
+            table_metadata: dict[str, Any] = {}
+            table_options_error = ""
+            try:
+                history_rows, _ = _run_cql_template(
+                    target_namespace,
+                    target_pod,
+                    "scylladb_compaction_history.v1",
+                    container=container,
+                    operation="scylladb_compaction_history_read",
+                )
+            except Exception as exc:
+                errors.append(f"{label}: system.compaction_history unavailable: {_scylladb_redacted_text(exc, 160)}")
+            if keyspace and table:
+                try:
+                    rows, _ = _run_cql_template(
+                        target_namespace,
+                        target_pod,
+                        "scylladb_table_options.v1",
+                        {"keyspace": keyspace, "table": table},
+                        container=container,
+                        operation="scylladb_table_metadata_read",
+                    )
+                    table_metadata = rows[0] if rows else {}
+                    if not table_metadata:
+                        table_options_error = f"{keyspace}.{table} was not visible in system_schema.tables."
+                except Exception as exc:
+                    table_options_error = f"table options unavailable: {_scylladb_redacted_text(exc, 160)}"
+            errors.extend(f"{label}: {table_options_error}" for _ in [0] if table_options_error)
+
+            gc_grace = _scylladb_option_value(table_metadata.get("options"), "gc_grace_seconds")
+            strategy = _scylladb_option_value(table_metadata.get("compaction"), "class") or _scylladb_option_value(
+                table_metadata.get("compaction"), "compaction_strategy_class"
+            )
+            compression = _scylladb_option_value(table_metadata.get("compression"), "sstable_compression") or _scylladb_option_value(
+                table_metadata.get("compression"), "class"
+            )
+            tablestats = _scylladb_parse_tablestats(tablestats_output, keyspace or "", table or "")
+            history = [
+                {
+                    "table": f"{row.get('keyspace_name', '')}.{row.get('columnfamily_name', '')}"[:120],
+                    "bytes_in": _scylladb_number(row.get("bytes_in")),
+                    "bytes_out": _scylladb_number(row.get("bytes_out")),
+                    "ratio": (
+                        _scylladb_number(row.get("bytes_in")) / _scylladb_number(row.get("bytes_out"))
+                        if _scylladb_number(row.get("bytes_out"))
+                        else None
+                    ),
+                    "started_at": _scylladb_timestamp(row.get("started_at")).isoformat()
+                    if _scylladb_timestamp(row.get("started_at"))
+                    else "",
+                }
+                for row in history_rows[:20]
+            ]
+            repair_lines, repair_errors = _scylladb_repair_evidence(target_namespace, container)
+            errors.extend(f"{label}: {error}" for error in repair_errors)
+            forgotten = [row for row in snapshot_rows if not row["created_at"] and row["size"] not in {"0", "0B"}]
+            section = [f"### {label}"]
+            section.append(
+                f"- Compactions: pending={pending or 'unknown'}; active={len(active_compactions)}; "
+                f"throughput={_scylladb_redacted_text(throughput_output, 64) or 'unavailable'}."
+            )
+            if active_compactions:
+                section.append("- Active compactions:")
+                for row in active_compactions[:5]:
+                    section.append(
+                        f"  - id={row['id']}; type={row['type']}; target={row['target']}; "
+                        f"completed={row['completed'] or 'unknown'}/{row['total'] or 'unknown'}."
+                    )
+            if history:
+                total_in = sum(value["bytes_in"] or 0 for value in history)
+                total_out = sum(value["bytes_out"] or 0 for value in history)
+                section.append(
+                    f"- Recent compaction history: rows={len(history)}; bytes_in={total_in:.0f}; "
+                    f"bytes_out={total_out:.0f}; ratio={total_in / total_out:.2f}x."
+                    if total_out
+                    else f"- Recent compaction history: rows={len(history)}; bytes_in={total_in:.0f}."
+                )
+                section.append("- Bounded history:")
+                for row in history[:5]:
+                    section.append(
+                        f"  - table={row['table']}; bytes_in={row['bytes_in'] or 'unknown'}; "
+                        f"bytes_out={row['bytes_out'] or 'unknown'}; ratio={row['ratio'] or 'unknown'}; started_at={row['started_at'] or 'unknown'}."
+                    )
+            else:
+                section.append("- Recent compaction history: unavailable.")
+            if keyspace and table:
+                section.append(
+                    f"- Table {keyspace}.{table}: SSTables={tablestats.get('sstable_count', 'unknown')}; "
+                    f"space_used_live={tablestats.get('space_used_live', 'unknown')}; "
+                    f"snapshot_space={tablestats.get('space_used_snapshot', 'unknown')}; "
+                    f"tombstone_evidence={tablestats.get('tombstones', 'unknown')}."
+                )
+                section.append(
+                    f"- gc_grace_seconds={gc_grace or 'unknown'}; compaction_strategy={strategy or 'unknown'}; "
+                    f"compression={compression or 'unknown'}."
+                )
+                histogram_rows = _scylladb_parse_tablehistograms(histogram_output)
+                if histogram_rows:
+                    section.append("- Table histogram evidence (includes SSTables-per-read when exposed):")
+                    section.extend(
+                        f"  - {_scylladb_redacted_text(json.dumps(row, sort_keys=True), 360)}"
+                        for row in histogram_rows[:5]
+                    )
+                else:
+                    section.append("- Table histogram evidence: unavailable; SSTables-per-read cannot be inferred.")
+            section.extend(repair_lines or ["- Scylla Manager repair views: not discovered in selected scope."])
+            if snapshot_rows:
+                section.append(f"- Snapshots: {len(snapshot_rows)} visible; forgotten/undated={len(forgotten)}.")
+                section.extend(
+                    f"  - snapshot={row['snapshot']}; size={row['size']}; created_at={row['created_at'] or 'unavailable'}."
+                    for row in snapshot_rows[:5]
+                )
+            else:
+                section.append("- Snapshots: no parseable rows or nodetool listsnapshots unavailable.")
+            advice: list[str] = []
+            if pending and pending > 20:
+                advice.append("Pending compactions are elevated; verify disk headroom and throughput before any operator action.")
+            if history:
+                ratios = [row["ratio"] for row in history if row["ratio"] is not None and row["ratio"] > 0]
+                if ratios and max(ratios) > 1.3:
+                    advice.append("Some compactions show high input/output amplification; review strategy and write pattern with evidence.")
+            tombstone_count = _scylladb_number(tablestats.get("tombstones", "0").rstrip("Bb"))
+            gc_grace_count = _scylladb_number(gc_grace)
+            if (tombstone_count is not None and tombstone_count > 10_000) or (gc_grace_count is not None and gc_grace_count > 86_400):
+                advice.append("Tombstone or GC-grace evidence warrants review of TTL, delete patterns, and repair cadence.")
+            if forgotten:
+                advice.append("Undated non-empty snapshots may be forgotten; let the operator verify retention before deletion.")
+            if not advice:
+                advice.append("No specific compaction or repair threshold was exceeded in the available evidence.")
+            section.append("- Advisory next steps:")
+            section.extend(f"  - {item}" for item in advice)
+            section.append("- All findings are advisory. No compaction, repair, snapshot, configuration, data, or Kubernetes state was changed.")
+            sections.append("\n".join(section))
+        except Exception as exc:
+            errors.append(f"{label}: {_scylladb_redacted_text(exc, 320)}")
+
+    if not sections and errors:
+        return _scylladb_tool_error(tool, "; ".join(errors), mode)
+    report = ["ScyllaDB compaction and repair health (advisory only):", "", *"\n\n".join(sections).splitlines()]
+    if errors:
+        report.extend(["Skipped pods/evidence errors:", *(f"- {error}" for error in errors), ""])
+    report.append("No changes were made; this analysis is advisory only.")
+    return _scylladb_tool_output(
+        tool,
+        "\n".join(report),
+        mode,
+        metadata={"namespace": namespace, "pod": pod, "keyspace": keyspace, "table": table},
+    )
+
+
+def _scylladb_container_tuning(pod: Any) -> tuple[list[str], dict[str, Any]]:
+    lines: list[str] = []
+    evidence: dict[str, Any] = {"qos": "unknown", "cpu_request": "", "cpu_limit": "", "memory_limit": ""}
+    containers = list(getattr(getattr(pod, "spec", None), "containers", None) or [])
+    requests: dict[str, str] = {}
+    limits: dict[str, str] = {}
+    invocation: list[str] = []
+    for container in containers:
+        resources = getattr(container, "resources", None)
+        for target, source in ((requests, "requests"), (limits, "limits")):
+            values = dict(getattr(resources, source, None) or {})
+            for name in ("cpu", "memory"):
+                if name in values and name not in target:
+                    target[name] = str(values[name])
+        invocation.extend(str(value) for value in (getattr(container, "command", None) or []))
+        invocation.extend(str(value) for value in (getattr(container, "args", None) or []))
+    evidence["cpu_request"] = requests.get("cpu", "")
+    evidence["cpu_limit"] = limits.get("cpu", "")
+    evidence["memory_limit"] = limits.get("memory", "")
+    guaranteed = bool(
+        requests.get("cpu") and limits.get("cpu") and requests.get("cpu") == limits.get("cpu")
+        and requests.get("memory") and limits.get("memory") and requests.get("memory") == limits.get("memory")
+    )
+    evidence["qos"] = "Guaranteed candidates" if guaranteed else "not Guaranteed by container resources"
+    evidence["cpu_pinning"] = any(value.startswith("--cpuset") or value == "cpuset" for value in invocation)
+    evidence["smp"] = next((value for value in invocation if value.startswith("--smp") or value == "smp"), "")
+    evidence["developer_mode"] = any(value.lower() in {"--developer-mode", "--developer-mode=1"} for value in invocation)
+    lines.append(
+        f"- Kubernetes tuning: QOS={evidence['qos']}; CPU request={evidence['cpu_request'] or 'unavailable'}; "
+        f"CPU limit={evidence['cpu_limit'] or 'unavailable'}; memory limit={evidence['memory_limit'] or 'unavailable'}; "
+        f"CPU pinning={'present' if evidence['cpu_pinning'] else 'not present'}; "
+        f"--smp={evidence['smp'] or 'unavailable'}; developer_mode={'present' if evidence['developer_mode'] else 'not present'}."
+    )
+    return lines, evidence
+
+
+def _scylladb_disk_evidence(
+    pod_item: Any,
+    v1: Any,
+    namespace: str,
+    pod_name: str,
+    *,
+    container: Optional[str],
+) -> tuple[list[str], list[str]]:
+    lines: list[str] = []
+    errors: list[str] = []
+    mounts: list[tuple[str, str]] = []
+    for container in getattr(getattr(pod_item, "spec", None), "containers", None) or []:
+        for mount in getattr(container, "volume_mounts", None) or []:
+            for volume in getattr(getattr(pod_item, "spec", None), "volumes", None) or []:
+                if getattr(volume, "name", None) == getattr(mount, "name", None):
+                    claim = str(getattr(getattr(volume, "persistent_volume_claim", None), "claim_name", "") or "")
+                    if claim:
+                        mounts.append((str(getattr(mount, "mount_path", "") or ""), claim))
+    for path, claim in mounts[:4]:
+        try:
+            resource = v1.read_namespaced_persistent_volume_claim(name=claim, namespace=namespace)
+            capacity = str((getattr(resource, "status", None).capacity or {}).get("storage", "")) if getattr(resource, "status", None) else ""
+            storage_class = str(getattr(getattr(resource, "spec", None), "storage_class_name", "") or "")
+            local = bool(storage_class and ("local" in storage_class.lower() or "pd-ssd" not in storage_class.lower()))
+            lines.append(f"- PVC {claim} at {path}: capacity={capacity or 'unknown'}; storage_class={storage_class or 'unavailable'}; local_hint={local}.")
+        except Exception as exc:
+            errors.append(f"PVC {claim} unavailable: {_scylladb_redacted_text(exc, 160)}")
+    try:
+        from .tools import _pod_exec
+
+        output = _pod_exec(
+            namespace,
+            pod_name,
+            ["df", "-P"],
+            container,
+            "scylladb_disk_usage_readonly",
+            timeout_seconds=20,
+        )
+        for line in str(output or "").splitlines()[:12]:
+            fields = line.split()
+            if len(fields) >= 6 and (fields[0].startswith("/") or fields[5].startswith("/")):
+                used_percent = fields[4].rstrip("%")
+                lines.append(f"- Disk {fields[5]}: used={fields[2]}; available={fields[3]}; used_percent={used_percent}%.")
+    except Exception as exc:
+        errors.append(f"disk usage unavailable: {_scylladb_redacted_text(exc, 160)}")
+    return lines, errors
+
+
+def _scylladb_partition_rows(
+    namespace: str,
+    pod_name: str,
+    keyspace: str,
+    table: str,
+    *,
+    container: Optional[str],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    errors: list[str] = []
+    rows: list[dict[str, Any]] = []
+    try:
+        rows, _ = _run_cql_template(
+            namespace,
+            pod_name,
+            "scylladb_large_partitions.v1",
+                    {"limit": _SCYLLA_PARTITION_ROW_LIMIT},
+            container=container,
+            operation="scylladb_large_partitions_read",
+        )
+    except Exception as exc:
+        errors.append(f"system.large_partitions unavailable: {_scylladb_redacted_text(exc, 160)}")
+        return rows, errors
+    if keyspace or table:
+        rows = [
+            row
+            for row in rows
+            if (not keyspace or str(row.get("keyspace_name", "")).lower() == keyspace.lower())
+            and (not table or str(row.get("table_name", "")).lower() == table.lower())
+        ]
+    for row in rows:
+        raw_key = row.pop("partition_key", row.pop("key", ""))
+        row["partition_key_hash"] = _scylladb_hash_partition_key(raw_key)
+    return rows, errors
+
+
+def get_scylladb_resource_report(
+    namespace: Optional[str] = None,
+    pod: Optional[str] = None,
+    output_mode: str = "human",
+    *,
+    container: Optional[str] = None,
+    label_selector: Optional[str] = None,
+) -> str:
+    """Analyze Scylla memory, shards, disks, and hot-partition prerequisites read-only."""
+    tool = "get_scylladb_resource_report"
+    mode = "human"
+    try:
+        mode = _scylladb_output_mode(output_mode)
+        from .tools import _load_kubernetes_client
+
+        v1 = _load_kubernetes_client()
+        pods = _scylladb_pod_candidates(v1, namespace, pod, label_selector)
+    except Exception as exc:
+        return _scylladb_tool_error(tool, f"Error preparing ScyllaDB resource analysis: {exc}", mode)
+    if not pods:
+        return _scylladb_tool_error(
+            tool,
+            "No ScyllaDB database node pods found. Use find_database_pods with 'scylladb' to confirm labels.",
+            mode,
+        )
+
+    sections: list[str] = []
+    errors: list[str] = []
+    for pod_item in pods[:8]:
+        target_namespace = str(getattr(getattr(pod_item, "metadata", None), "namespace", "") or "")
+        target_pod = str(getattr(getattr(pod_item, "metadata", None), "name", "") or "")
+        label = f"{target_namespace}/{target_pod}"
+        try:
+            tuning_lines, tuning_evidence = _scylladb_container_tuning(pod_item)
+            disk_lines, disk_errors = _scylladb_disk_evidence(
+                pod_item,
+                v1,
+                target_namespace,
+                target_pod,
+                container=container,
+            )
+            errors.extend(f"{label}: {error}" for error in disk_errors)
+            info_output = _scylladb_collect_command_evidence(
+                target_namespace,
+                target_pod,
+                ["nodetool", "info"],
+                container=container,
+                label=label,
+                errors=errors,
+            )
+            info_evidence = _scylladb_evidence_rows(info_output, 12)
+            templates = {
+                "memory": "scylladb_memory.v1",
+                "io_queue": "scylladb_io_queue.v1",
+                "scheduler": "scylladb_scheduler_groups.v1",
+                "reactor": "scylladb_reactor_utilization.v1",
+                "cache": "scylladb_cache_stats.v1",
+            }
+            evidence: dict[str, list[dict[str, Any]]] = {}
+            for name, template_id in templates.items():
+                try:
+                    evidence[name], _ = _run_cql_template(
+                        target_namespace,
+                        target_pod,
+                        template_id,
+                        container=container,
+                        operation=f"scylladb_{name}_read",
+                    )
+                except Exception as exc:
+                    evidence[name] = []
+                    errors.append(f"{label}: {name} virtual evidence unavailable: {_scylladb_redacted_text(exc, 160)}")
+            partition_rows, partition_errors = _scylladb_partition_rows(
+                target_namespace,
+                target_pod,
+                "",
+                "",
+                container=container,
+            )
+            errors.extend(f"{label}: {error}" for error in partition_errors)
+            section = [f"### {label}"]
+            section.extend(tuning_lines)
+            section.append("- nodetool info:")
+            section.extend(f"  - {_scylladb_redacted_text(json.dumps(row, sort_keys=True), 240)}" for row in info_evidence[:6] if row)
+            for name, rows in evidence.items():
+                section.append(f"- {name} evidence: {len(rows)} rows.")
+                for row in rows[:3]:
+                    section.append(f"  - {_scylladb_redacted_text(json.dumps(row, sort_keys=True), 360)}")
+            for row in evidence["reactor"][:5]:
+                shard = row.get("shard", row.get("shard_id", "unknown"))
+                utilization = next(
+                    (row[name] for name in ("utilization", "cpu_utilization", "utilization_percent", "busy_percent", "value") if row.get(name) not in (None, "")),
+                    "unknown",
+                )
+                section.append(f"  - Reactor shard={shard}; utilization={utilization}.")
+            for row in evidence["scheduler"][:5]:
+                section.append(
+                    f"  - Scheduler group={row.get('group', row.get('name', 'unknown'))}; runtime={row.get('runtime', 'unknown')}; "
+                    f"quota_violations={row.get('task_quota_violations', row.get('quota_violations', 'unknown'))}."
+                )
+            memory_fields = sorted(
+                {
+                    name
+                    for row in evidence["memory"]
+                    for name, value in row.items()
+                    if any(token in name.lower() for token in ("lsa", "reserve", "cache")) and value not in (None, "")
+                }
+            )
+            section.append(f"- LSA/cache/reserve fields visible: {', '.join(memory_fields) or 'unavailable'}.")
+            cache_hits = sum(_scylladb_number(row.get("hits")) or 0 for row in evidence["cache"])
+            cache_misses = sum(_scylladb_number(row.get("misses")) or 0 for row in evidence["cache"])
+            if cache_hits + cache_misses:
+                section.append(f"- Cache hit rate: {cache_hits / (cache_hits + cache_misses):.1%}.")
+            else:
+                section.append("- Cache hit rate: unavailable from readable virtual evidence.")
+            if not any(evidence.values()):
+                section.append("- Shard-local virtual evidence is unavailable; report prerequisites instead of estimating shard balance.")
+            section.extend(disk_lines or ["- Disk capacity evidence unavailable."])
+            section.append(f"- Large-partition virtual-table rows: {len(partition_rows)}.")
+            for row in partition_rows[:5]:
+                section.append(
+                    f"  - table={row.get('keyspace_name', '')}.{row.get('table_name', '')}; partition={row.get('partition_key_hash', 'unavailable')}; "
+                    f"size={row.get('partition_size', 'unknown')}; rows={row.get('rows', 'unknown')}."
+                )
+            advice: list[str] = []
+            if tuning_evidence["qos"] != "Guaranteed candidates":
+                advice.append("Use Guaranteed QoS with equal CPU and memory requests/limits as an operator-approved change, after load testing.")
+            if not tuning_evidence["cpu_pinning"]:
+                advice.append("CPU pinning and shard/CPU alignment can reduce scheduler interference; review platform constraints first.")
+            hot_shards = [
+                row
+                for row in evidence["reactor"]
+                if any(
+                    _scylladb_number(row.get(name)) is not None and (_scylladb_number(row.get(name)) or 0) > 90
+                    for name in ("utilization", "cpu_utilization", "utilization_percent", "busy_percent", "value")
+                )
+            ]
+            if hot_shards:
+                advice.append("Reactor-utilization evidence shows shard(s) above 90%; prefer shard-aware drivers and balanced key placement.")
+            if any(str(row.get("allocation_failure", row.get("alloc_fail", ""))).lower() not in {"", "0", "false"} for row in evidence["memory"]):
+                advice.append("Allocation-failure evidence is present; investigate memory reserves and load before changing limits.")
+            if any(str(row.get("delay", row.get("queue_delay", ""))).lower() not in {"", "0"} for row in evidence["io_queue"]):
+                advice.append("I/O queue delay evidence is present; correlate with compaction and read/write patterns.")
+            if not advice:
+                advice.append("No specific resource threshold was exceeded in the available evidence.")
+            section.append("- Advisory next steps:")
+            section.extend(f"  - {item}" for item in advice)
+            section.append("- All findings are advisory. No tuning, resource, restart, compaction, data, or Kubernetes state was changed.")
+            sections.append("\n".join(section))
+        except Exception as exc:
+            errors.append(f"{label}: {_scylladb_redacted_text(exc, 320)}")
+
+    if not sections and errors:
+        return _scylladb_tool_error(tool, "; ".join(errors), mode)
+    report = ["ScyllaDB memory, shard, disk, and partition analysis (advisory only):", "", *"\n\n".join(sections).splitlines()]
+    if errors:
+        report.extend(["Skipped pods/evidence errors:", *(f"- {error}" for error in errors), ""])
+    report.append("No changes were made; this analysis is advisory only.")
+    return _scylladb_tool_output(
+        tool,
+        "\n".join(report),
+        mode,
+        metadata={"namespace": namespace, "pod": pod},
+    )
+
+
+def analyze_scylladb_partitions(
+    namespace: Optional[str] = None,
+    pod: Optional[str] = None,
+    keyspace: Optional[str] = None,
+    table: Optional[str] = None,
+    duration_seconds: int = 5,
+    output_mode: str = "human",
+    *,
+    container: Optional[str] = None,
+    label_selector: Optional[str] = None,
+) -> str:
+    """Collect one bounded, node-local hot-partition sample read-only."""
+    tool = "analyze_scylladb_partitions"
+    mode = "human"
+    try:
+        mode = _scylladb_output_mode(output_mode)
+        if table and not keyspace:
+            raise ValueError("A keyspace is required when table is specified.")
+        if keyspace and not _SCYLLA_IDENTIFIER_RE.fullmatch(keyspace):
+            raise ValueError("keyspace must be a valid identifier.")
+        if table and not _SCYLLA_IDENTIFIER_RE.fullmatch(table):
+            raise ValueError("table must be a valid identifier.")
+        try:
+            duration = int(duration_seconds)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("duration_seconds must be an integer.") from exc
+        duration = max(1, min(60, duration))
+        from .tools import _load_kubernetes_client
+
+        v1 = _load_kubernetes_client()
+        pods = _scylladb_pod_candidates(v1, namespace, pod, label_selector)
+    except Exception as exc:
+        return _scylladb_tool_error(tool, f"Error preparing ScyllaDB partition analysis: {exc}", mode)
+    if not pods:
+        return _scylladb_tool_error(
+            tool,
+            "No ScyllaDB database node pods found. Use find_database_pods with 'scylladb' to confirm labels.",
+            mode,
+        )
+    pod_item = pods[0]
+    target_namespace = str(getattr(getattr(pod_item, "metadata", None), "namespace", "") or "")
+    target_pod = str(getattr(getattr(pod_item, "metadata", None), "name", "") or "")
+    label = f"{target_namespace}/{target_pod}"
+    errors: list[str] = []
+    top_rows: list[dict[str, Any]] = []
+    if keyspace and table:
+        try:
+            output = _run_nodetool(
+                target_namespace,
+                target_pod,
+                ["nodetool", "toppartitions", f"--duration={duration * 1000}", keyspace, table],
+                container,
+                timeout_seconds=max(15, min(120, duration + 10)),
+            )
+            top_rows = _scylladb_evidence_rows(output, 20)
+        except Exception as exc:
+            errors.append(f"{label}: nodetool toppartitions unavailable: {_scylladb_redacted_text(exc, 160)}")
+    else:
+        errors.append(f"{label}: nodetool toppartitions was not requested; provide keyspace and table.")
+    large_rows, large_errors = _scylladb_partition_rows(
+        target_namespace,
+        target_pod,
+        keyspace or "",
+        table or "",
+        container=container,
+    )
+    errors.extend(f"{label}: {error}" for error in large_errors)
+    section = [f"### {label}", f"- Sample duration: {duration} seconds (bounded)."]
+    if keyspace and table:
+        section.append(f"- Target: {keyspace}.{table}.")
+    else:
+        section.append("- Target: all visible tables in the bounded large-partition view; nodetool toppartitions requires keyspace and table.")
+    if top_rows:
+        section.append("- Hot-partition sample:")
+        for row in top_rows[:10]:
+            raw_key = row.pop("field_0", row.pop("partition", ""))
+            row["partition_key_hash"] = _scylladb_hash_partition_key(raw_key)
+            section.append(f"  - {_scylladb_redacted_text(json.dumps(row, sort_keys=True), 320)}; partition_hint={row['partition_key_hash']}.")
+    else:
+        section.append("- Hot-partition sample: unavailable or empty.")
+    if large_rows:
+        section.append(f"- Large-partition evidence: {len(large_rows)} rows.")
+        for row in large_rows[:5]:
+            section.append(
+                f"  - partition={row.get('partition_key_hash', 'unavailable')}; size={row.get('partition_size', 'unknown')}; "
+                f"rows={row.get('rows', 'unknown')}."
+            )
+    else:
+        section.append("- Large-partition evidence: unavailable or empty.")
+    section.append("- Advisory next steps:")
+    section.append("  - Treat one node's toppartitions sample as node-local; repeat on other shard leaders before cluster-wide conclusions.")
+    if large_rows:
+        section.append("  - Review key design, shard-aware driver routing, and compaction impact without changing data.")
+    section.append("- All findings are advisory. No data, compaction, repair, or Kubernetes state was changed.")
+    report = ["ScyllaDB hot-partition analysis (advisory only):", "", *"\n".join(section).splitlines()]
+    if errors:
+        report.extend(["Skipped pods/evidence errors:", *(f"- {error}" for error in errors), ""])
+    report.append("No changes were made; this analysis is advisory only.")
+    return _scylladb_tool_output(
+        tool,
+        "\n".join(report),
+        mode,
+        metadata={"namespace": namespace, "pod": pod, "keyspace": keyspace, "table": table, "duration_seconds": duration},
+    )
 
 
 def _scylladb_bool_setting(value: str) -> Optional[bool]:

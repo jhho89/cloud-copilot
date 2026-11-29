@@ -52,12 +52,13 @@ Only these read-only commands are accepted:
 - `tablestats`/`cfstats` and `tablehistograms`/`cfhistograms`
 - `proxyhistograms`, `compactionstats`, `compactionhistory`
 - `netstats`, `listsnapshots`, `viewbuildstatus`
+- `toppartitions`
 - `describering`, `getendpoints`
 - `getcompactionthroughput`, `getstreamthroughput`
 
 Unknown subcommands are rejected by default. Unknown flags are rejected per command, and keyspace/table targets must be validated identifiers. Validation happens before binary detection and before exec.
 
-The CQL registry accepts no user statements. Templates are versioned, start with `SELECT JSON`, target only system, system_schema, or Scylla system/virtual system tables, and always have a bounded `LIMIT`. `ALLOW FILTERING`, `TRACING ON`, writes, DDL, and maintenance statements are not reachable. `limit` is clamped and `session_id` must be a UUID when those templates use parameters.
+The CQL registry accepts no user statements. Templates are versioned, start with `SELECT JSON`, target only system, system_schema, or Scylla system/virtual system tables, and always have a bounded `LIMIT`. `ALLOW FILTERING`, `TRACING ON`, writes, DDL, and maintenance statements are not reachable. `limit` is clamped; `session_id` must be a UUID, and keyspace/table parameters must be validated identifiers.
 
 ## Slow-query analysis
 
@@ -85,3 +86,15 @@ It does not read application rows, run `EXPLAIN`-like user CQL, issue `ALTER`, c
 The report preserves missing privilege, missing virtual-table, missing tracing, and nodetool evidence as gaps instead of inventing evidence. Recommendations are advisory cards with triggering evidence, suggested change, risk/trade-off, migration/recompaction cost, and `No change was applied.`
 
 Advice may cover partition-key bucketing, query-table denormalization, materialized-view suitability, secondary-index and `ALLOW FILTERING` alternatives, multi-partition `IN` and range scans, paging/limit evidence gaps, LWT frequency, collection and counter growth, TWCS suitability for time-series data, RF/rack assumptions, and tablet-mode verification. For hot partitions, correlate this node-local evidence with separate targeted runs; one node is not a cluster-wide conclusion.
+
+## Compaction, repair, and snapshot health
+
+`get_scylladb_compaction_report(namespace=None, pod=None, keyspace=None, table=None, output_mode="human")` is diagnostic-only. It reads `compactionstats -H`, `compactionhistory`, optional `tablestats keyspace.table` and `tablehistograms keyspace.table`, `listsnapshots`, and `getcompactionthroughput` through the existing nodetool allowlist, plus `system.compaction_history` and optional table options through versioned `SELECT JSON` templates. It reports pending and active work, throughput, compaction input/output ratios, recent history, SSTable and space evidence, SSTables-per-read when table histograms expose it, compression, tombstone indicators, GC-grace context, and bounded snapshot rows. Missing evidence is labeled as a prerequisite rather than inferred.
+
+Repair cadence comes only from Scylla Manager's read-only `sctool status`, `sctool tasks`, and `sctool progress` views when a Manager pod is discoverable in scope. The tool never creates, modifies, restarts, or cancels Manager tasks. If no Manager pod is found, the report says so rather than assuming repair health. Snapshots are listed with `nodetool listsnapshots`; undated non-empty rows are flagged for operator retention review. No compaction, repair, cleanup, snapshot deletion, configuration, data, or Kubernetes change is executed.
+
+## Resource, shard, disk, and partition forensics
+
+`get_scylladb_resource_report(namespace=None, pod=None, output_mode="human")` collects Kubernetes container resource evidence (including CPU/memory requests and limits, a Guaranteed QoS hint, `--smp`, `--cpuset`, and developer-mode invocation hints), PVC capacity and storage-class hints, one direct `df -P` read, `nodetool info`, and bounded readable Scylla virtual-table evidence. The latter may expose reactor utilization, scheduler groups, memory, cache, and I/O-queue evidence; version-dependent or RBAC-protected sources are reported as unavailable rather than invented. The report correlates large-partition evidence from `system.large_partitions` and never probes the unauthenticated localhost REST API.
+
+`analyze_scylladb_partitions(namespace, pod, keyspace=None, table=None, duration_seconds=5, output_mode="human")` uses one node and one bounded `nodetool toppartitions` run when keyspace and table identifiers are supplied. The duration is clamped to 1-60 seconds and the exec timeout remains bounded. It also reads a bounded `system.large_partitions` sample. Partition keys are emitted only as truncated SHA-256 fingerprints when available, or omitted; raw key text is never returned. One node's sample is node-local. All recommendations on hot partitions, shard-aware drivers, compaction scheduling, CPU pinning, Guaranteed QoS, and memory-limit alignment are advisory and no change is applied.

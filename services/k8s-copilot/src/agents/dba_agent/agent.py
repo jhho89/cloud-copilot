@@ -28,6 +28,9 @@ from .clickhouse import (
 from .scylla import (
     get_scylladb_slow_queries,
     recommend_scylladb_data_model,
+    get_scylladb_compaction_report,
+    get_scylladb_resource_report,
+    analyze_scylladb_partitions,
 )
 from .idle_metrics import collect_database_idle_assessment
 from dotenv import load_dotenv
@@ -52,6 +55,9 @@ Available tools:
 - get_clickhouse_remediation_recommendations: Correlate existing ClickHouse evidence into advisory remediation cards without applying changes.
 - get_scylladb_slow_queries: Read node-local system_traces slow-query evidence and read-only nodetool histograms without enabling tracing or changing configuration.
 - recommend_scylladb_data_model: Read bounded ScyllaDB schema metadata, large partition/row/cell evidence, and safe read-only nodetool evidence to advise query-table design without applying changes.
+- get_scylladb_compaction_report: Read compaction, tombstone, GC-grace, repair-cadence, and snapshot evidence without running compactions or repairs.
+- get_scylladb_resource_report: Read memory, shard, scheduler, cache, disk, Kubernetes tuning, and large-partition evidence without changing resources.
+- analyze_scylladb_partitions: Collect one bounded node-local toppartitions sample and large-partition evidence with partition keys hashed or unavailable.
 - get_clickhouse_parts_report: Read only system.parts, merge, mutation, detached-part, part-log, and error evidence for MergeTree forensics.
 - get_clickhouse_resource_report: Read only system memory/cache/disk/storage-policy evidence and metadata-only table, partition, and column size leaders.
 - get_mysql_slow_queries: Read recent slow-query entries from database pod logs, or from an operator-allowlisted file via a read-only tail exec.
@@ -189,6 +195,19 @@ For ScyllaDB data-model and query-pattern advice:
 4. Recommendations are advisory cards with triggering evidence, suggested change, risk/trade-off, migration/recompaction cost, and "No change was applied." Never generate or execute ALTER TABLE, CREATE TABLE, CREATE MATERIALIZED VIEW, nodetool repair, compaction, cleanup, or any other mutation.
 5. For denormalization and materialized views, require an exact access pattern and operator review. Treat one node's trace/histogram evidence as local; repeat targeted runs for other nodes or shards before claiming a cluster-wide hot partition.
 6. Return output_mode="json" verbatim when requested; the envelope is cloud-copilot.dba.scylladb.v1 with bounded metadata/errors.
+For ScyllaDB compaction and repair health:
+1. Use get_scylladb_compaction_report. Prefer namespace and pod. Pass keyspace and table only as valid unquoted identifiers when table-specific evidence is requested.
+2. The tool uses only registered compaction, history, table, snapshot, and throughput views plus system.compaction_history. It never runs repair, cleanup, snapshot deletion, or compaction.
+3. Scylla Manager access is limited to fixed read-only sctool status, tasks, and progress views. Never create, modify, restart, or cancel Manager tasks.
+4. Compare tombstone and GC-grace evidence with repair cadence, report missing views as prerequisites, and flag forgotten snapshots only when retention evidence supports it.
+5. Every recommendation is advisory, evidence-linked, and must state that no compaction, repair, snapshot, configuration, or data change was applied.
+
+For ScyllaDB memory, shard, disk, and hot-partition analysis:
+1. Use get_scylladb_resource_report for memory/shard/disk tuning and analyze_scylladb_partitions for one bounded table sample. Prefer namespace and pod.
+2. Resource evidence may include nodetool info, Kubernetes resources/volumes, read-only df, and readable virtual system tables. It never changes resources, restarts pods, tunes Scylla, or probes the unauthenticated REST API.
+3. If shard-local virtual evidence or disk capacity is unavailable, report the prerequisite rather than inventing utilization. Cloud/Monitoring and in-process virtual-table behavior are version-dependent.
+4. Hash or omit partition keys; never print raw partition-key values. One node's toppartitions sample is node-local.
+5. Advise on hot partitions, shard-aware drivers, compaction scheduling, CPU pinning, Guaranteed QoS, and memory-limit alignment only with triggering evidence and explicitly state that no change was applied.
 
 For Redis/Valkey output:
 1. Every Redis/Valkey diagnostic supports output_mode='human' (default) or output_mode='json'. JSON is a stable envelope with schema_version, tool, status, generated_at, data.report, and metadata/errors; keep the human Markdown text unchanged unless the user asks for JSON.
@@ -232,6 +251,9 @@ The tool reads Kubernetes pod logs by default for MySQL/MariaDB, which must have
         get_clickhouse_remediation_recommendations,
         get_scylladb_slow_queries,
         recommend_scylladb_data_model,
+        get_scylladb_compaction_report,
+        get_scylladb_resource_report,
+        analyze_scylladb_partitions,
     ],
 )
 
